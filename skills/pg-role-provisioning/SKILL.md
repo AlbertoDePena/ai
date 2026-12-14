@@ -79,6 +79,9 @@ automatically:
 ```bash
 CONN='postgresql://admin@localhost:5432/postgres'   # master conninfo, no password
 NS='acme'   # the user's chosen namespace — required, no default
+# Against a project's local dev stack (the local-dev-stack skill), the host and
+# port are that project's own: localhost on its POSTGRES_PORT lane, or
+# `docker exec -i <project>_postgres psql ...` from inside its container.
 
 # 1. Create orders_api_main + orders_api_cache + orders_api_dbos, apply
 #    the role model to all three (add -k to skip the cache db)
