@@ -1,36 +1,39 @@
 # The three app services. The backing services are NOT here.
 #
-# Postgres, S3, Redpanda, Mailpit and Grafana/OTel come from the machine's
-# shared local dev stack, which runs as its own compose project and is shared by
-# every repo (see the local-dev-stack skill). This project joins that stack's
-# network and addresses it by service name.
+# Postgres, S3, Redpanda, Mailpit and Grafana/OTel are this project's OWN local
+# dev stack, in docker-compose.devstack.yml - a separate compose project with
+# its own network, volumes and container names (see the local-dev-stack skill).
+# This file joins that network and addresses those services by service name.
 #
-#   ./setup-devstack.sh                 # once per machine: databases, bucket, topic
-#   docker compose up -d --build        # the three app services
+#   ./run-local.sh infra                # start this project's dev stack
+#   ./setup-devstack.sh                 # its databases, schema, bucket, topic
 #   ./migrate.sh                        # apply the app-DB schema (first run)
+#   docker compose up -d --build        # the three app services
 #   ./run-local.sh {api|worker|consumer}  # one process on the host instead
 #
-# Start the shared stack first - `./setup-devstack.sh` checks that it is up and
+# Start the dev stack first - `./setup-devstack.sh` checks that it is up and
 # tells you what to run if it isn't. There is deliberately no `depends_on` on
 # the backing services: compose can only express that within one project, and
 # these services fail fast on a missing dependency, which is the behaviour we
 # want to see anyway.
 #
-# Credentials come from .env (gitignored; copy .env.example) and must match the
-# shared stack's own .env. ${VAR:?...} fails loudly rather than starting a
-# service with blank credentials. In prod the backing services become managed
-# ones - RDS/Aurora, S3, MSK/Redpanda Cloud, SES, an OTel collector - and this
-# file is already only the part that deploys.
-name: fastapi-dbos-demo
+# Why two compose projects in one repo rather than one: this file is the part
+# that maps onto what deploys. In prod the backing services become managed ones
+# - RDS/Aurora, S3, MSK/Redpanda Cloud, SES, an OTel collector - and the
+# devstack file simply has no counterpart there.
+#
+# Credentials come from .env (gitignored; copy .env.example) - the same .env the
+# devstack file reads, so there is one copy of them. ${VAR:?...} fails loudly
+# rather than starting a service with blank credentials.
+name: ${PROJECT_NAME:?set it in .env}
 
-# The shared dev stack's network, created by that stack, not by this project.
-# Its name is <that stack's directory>_default - docker_default for the default
-# ~/Developer/docker location. `external: true` means "attach, don't create":
-# compose errors out if the stack isn't up, rather than quietly making an empty
-# network the app services would then fail to resolve names on.
+# This project's dev-stack network, created by docker-compose.devstack.yml, not
+# by this file. `external: true` means "attach, don't create": compose errors
+# out if the stack isn't up, rather than quietly making an empty network the app
+# services would then fail to resolve names on.
 networks:
   devstack:
-    name: ${DEVSTACK_NETWORK:-docker_default}
+    name: ${PROJECT_NAME:?set it in .env}_devstack
     external: true
 
 services:
@@ -41,28 +44,31 @@ services:
   # missing database or bad credentials, and you want to see that crash rather
   # than a crash loop hiding it.
   #
-  # In-network addresses below are the SHARED stack's service names - postgres,
-  # s3, redpanda, mailpit, grafana - which differ from .env's host-side values
-  # (localhost, 19092, ...). Both are correct; which applies depends on whether
-  # the process runs in a container or on the host.
+  # In-network addresses below are the dev stack's service names - postgres, s3,
+  # redpanda, mailpit, grafana - which differ from .env's host-side values
+  # (localhost and the project's port lane). Both are correct; which applies
+  # depends on whether the process runs in a container or on the host. Note the
+  # in-container ports never move with the lane: postgres:5432 and redpanda:9092
+  # regardless of what POSTGRES_PORT/KAFKA_PORT publish on the host.
   # ---------------------------------------------------------------------------
 
   # HTTP API + dashboard. Writes to S3, enqueues the DBOS workflow, reads the
   # Postgres read model.
-  #   http://localhost:8000/dashboard
+  #   http://localhost:${API_PORT:-8000}/dashboard
   api:
     build:
       context: .
       dockerfile: Dockerfile.api
     networks: [devstack]
     ports:
-      - "8000:8000"
+      - "${API_PORT:-8000}:8000"
     environment:
       DEV_MODE: "true"                  # flip to false + set AZURE_* to test real auth
       S3_ENDPOINT_URL: http://s3:9000
       S3_FORCE_PATH_STYLE: "true"
-      # The shared stack's Silo root credentials. In prod both are unset
-      # entirely and the task's IAM role supplies them.
+      # The dev stack's Silo root credentials (its MINIO_ROOT_USER/PASSWORD,
+      # one copy in .env). In prod both are unset entirely and the task's IAM
+      # role supplies them.
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:?set it in .env}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:?set it in .env}
       AWS_REGION: ${AWS_REGION:-us-east-1}
@@ -91,14 +97,14 @@ services:
 
   # DBOS queue worker. Dequeues what the API enqueued, updates S3, sends the
   # confirmation email, publishes the order.processed event.
-  #   health: http://localhost:8001/health
+  #   health: http://localhost:${WORKER_PORT:-8001}/health
   worker:
     build:
       context: .
       dockerfile: Dockerfile.worker
     networks: [devstack]
     ports:
-      - "8001:8001"
+      - "${WORKER_PORT:-8001}:8001"
     environment:
       S3_ENDPOINT_URL: http://s3:9000
       S3_FORCE_PATH_STYLE: "true"
@@ -107,7 +113,7 @@ services:
       AWS_REGION: ${AWS_REGION:-us-east-1}
       DBOS_DATABASE_URL: postgresql://${POSTGRES_USER:?set it in .env}:${POSTGRES_PASSWORD_URLENC:?set it in .env}@postgres:5432/orders_api_dbos
       KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
-      # Email: the shared stack's Mailpit (no auth/TLS). For SES/prod, point
+      # Email: the dev stack's Mailpit (no auth/TLS). For SES/prod, point
       # SMTP_HOST/PORT at the SES SMTP endpoint and set SMTP_USERNAME/
       # SMTP_PASSWORD/SMTP_USE_TLS.
       SMTP_HOST: mailpit
@@ -131,14 +137,14 @@ services:
 
   # DBOS Kafka consumer. @DBOS.kafka_consumer starts one durable workflow per
   # order.processed event: project it into Postgres, notify a downstream API.
-  #   health: http://localhost:8002/health
+  #   health: http://localhost:${CONSUMER_PORT:-8002}/health
   consumer:
     build:
       context: .
       dockerfile: Dockerfile.consumer
     networks: [devstack]
     ports:
-      - "8002:8002"
+      - "${CONSUMER_PORT:-8002}:8002"
     environment:
       # The read model the consumer's workflow writes - a DIFFERENT database
       # from the DBOS system DB.

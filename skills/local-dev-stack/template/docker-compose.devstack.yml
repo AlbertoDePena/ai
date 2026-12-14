@@ -1,0 +1,222 @@
+# This PROJECT's own local dev stack: Postgres, S3 (Silo), Redpanda + Console,
+# Mailpit, and otel-lgtm. One stack per project - its own compose project, its
+# own network, its own volumes - so its data, its containers and its lifecycle
+# belong to this repo and nothing else on the machine.
+#
+#   docker compose -f docker-compose.devstack.yml up -d     # start (idempotent)
+#   docker compose -f docker-compose.devstack.yml ps         # what's up
+#   docker compose -f docker-compose.devstack.yml logs -f postgres
+#   docker compose -f docker-compose.devstack.yml down       # stop, keep data
+#   docker compose -f docker-compose.devstack.yml down -v    # stop, delete THIS project's data
+#
+# Everything that could collide with another project - the compose project name,
+# the container names, the network name, the volume prefix and every published
+# host port - is derived from PROJECT_NAME and the port variables in .env. Two
+# projects run side by side by taking different port lanes; see .env.example.
+#
+# `down -v` here deletes only this project's volumes. No other repo is affected.
+
+# Names this compose project, which in turn prefixes the volumes below
+# (<PROJECT_NAME>_devstack_pgdata, ...). The app's own compose file uses the
+# bare PROJECT_NAME, so the two projects stay distinct in `docker compose ls`.
+name: ${PROJECT_NAME:?set PROJECT_NAME in .env}_devstack
+
+# The project's default network, named explicitly rather than left as
+# <project>_default. Service names resolve on it, so containers reach these
+# services as postgres:5432, s3:9000, redpanda:9092, mailpit:1025, grafana:4317.
+# An app compose file in this repo joins it by declaring the same name with
+# `external: true` - see README "Apps running inside Docker".
+networks:
+  default:
+    name: ${PROJECT_NAME}_devstack
+
+services:
+  # PostgreSQL - local relational database for development/testing.
+  #   Connection: postgresql://${POSTGRES_USER}@localhost:${POSTGRES_PORT}/postgres
+  postgres:
+    image: postgres:17-alpine
+    container_name: ${PROJECT_NAME}_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set it in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set it in .env}
+      POSTGRES_DB: postgres
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # Init SQL (extra databases, schemas, roles) runs on a FRESH volume only.
+      # The volume belongs to this project alone, so that is usable again - but
+      # it is first-boot-only, so prefer applying the same SQL with `psql` from a
+      # re-runnable setup script (see README "Giving the app its databases").
+      # Uncomment only if ./backing exists: a bind mount to a missing path makes
+      # Docker create an empty root-owned directory.
+      # - ./backing:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      # -h 127.0.0.1 on purpose: during first-time initdb Postgres serves the
+      # Unix socket only, so a socket-based pg_isready reports ready before TCP
+      # is accepted. start_period keeps those early failures off the retry count.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER} -d postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
+
+  # Silo - S3-compatible object storage for local dev/testing.
+  #   API:     http://localhost:${S3_PORT}
+  #   Console: http://localhost:${S3_CONSOLE_PORT}
+  #
+  # Silo is a community fork of the open-source MinIO server, maintained by the
+  # Pigsty project. Its rule is "the product is renamed, the protocol and your
+  # data are not" - the S3 API, the MINIO_* env vars, the command line and the
+  # on-disk format are all unchanged, so app code sees plain S3.
+  #
+  # WHY NOT MinIO, AND WHY NOT LOCALSTACK
+  #
+  # MinIO: its public images are gone. `minio/minio` and `minio/mc` both 404 on
+  # Docker Hub (the Hub API answers {"message":"object not found"}) and
+  # quay.io/minio/* requires auth. A stack pinned to those images only keeps
+  # working on a machine that still has the old image cached - a fresh machine
+  # cannot pull it, and neither can a teammate.
+  #
+  # LocalStack: tried and rejected. Its current images exit with code 55 and
+  # "License activation failed! ... set the LOCALSTACK_AUTH_TOKEN variable" -
+  # the last line that runs free is 4.9. And its community-edition S3 is held
+  # IN MEMORY: every bucket and object disappears on container restart
+  # (persistence is a paid feature), with no web console to inspect blobs.
+  #
+  # Silo runs free (AGPLv3, no token), persists blobs on the volume below,
+  # keeps MinIO's web console, and ships `mc` in the image.
+  s3:
+    # Pinned to a dated release, not :latest. Object-storage tags have already
+    # moved twice (MinIO withdrawn, LocalStack licence-gated) and this fork is
+    # young, so a floating tag is the same bet a third time. Use the plain tag,
+    # not -distroless - that variant has no `mc` or `sh`.
+    image: pgsty/silo:RELEASE.2026-09-16T00-00-00Z
+    container_name: ${PROJECT_NAME}_s3
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      # Silo keeps MinIO's variable names. It validates their length:
+      # user >= 3, password >= 8 characters, or it refuses to start.
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set it in .env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set it in .env}
+    ports:
+      - "${S3_PORT:-9000}:9000"
+      - "${S3_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      # Named `miniodata`: Silo reads MinIO's on-disk format as-is, so an
+      # existing MinIO volume carries over untouched.
+      - miniodata:/data
+    healthcheck:
+      # `mc` ships inside the image; this is its own readiness check.
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+
+  # Mailpit - local SMTP server with web UI for testing emails.
+  #   Web UI: http://localhost:${MAILPIT_UI_PORT}
+  #   SMTP:   localhost:${MAILPIT_SMTP_PORT}
+  mailpit:
+    image: axllent/mailpit:latest
+    container_name: ${PROJECT_NAME}_mailpit
+    restart: unless-stopped
+    environment:
+      MP_MAX_MESSAGES: 5000
+      MP_DATABASE: /data/mailpit.db
+      MP_SMTP_AUTH_ACCEPT_ANY: 1
+      MP_SMTP_AUTH_ALLOW_INSECURE: 1
+    ports:
+      - "${MAILPIT_UI_PORT:-8025}:8025"
+      - "${MAILPIT_SMTP_PORT:-1025}:1025"
+    volumes:
+      - mailpitdata:/data
+
+  # Redpanda - local Kafka-compatible streaming platform for development/testing.
+  #   From the host:        localhost:${KAFKA_PORT}
+  #   From another container: redpanda:9092
+  #
+  # The two advertised listeners are what make both work: `internal` is
+  # advertised as redpanda:9092 (resolvable only on this network) and
+  # `external` as localhost:${KAFKA_PORT} (resolvable only from the host).
+  # A client reaches the broker on the listener that matches where it runs.
+  redpanda:
+    image: redpandadata/redpanda:latest
+    container_name: ${PROJECT_NAME}_redpanda
+    restart: unless-stopped
+    command:
+      - redpanda
+      - start
+      - --smp=1
+      - --memory=1G
+      - --overprovisioned
+      - --node-id=0
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:${KAFKA_PORT:-19092}
+      - --mode=dev-container
+    ports:
+      - "${KAFKA_PORT:-19092}:19092"
+    volumes:
+      - redpandadata:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -q 'Healthy:.*true'"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # Redpanda Console - web UI for browsing topics and messages.
+  #   Web UI: http://localhost:${KAFKA_CONSOLE_PORT}
+  redpanda-console:
+    image: redpandadata/console:latest
+    container_name: ${PROJECT_NAME}_redpanda_console
+    restart: unless-stopped
+    depends_on:
+      - redpanda
+    environment:
+      KAFKA_BROKERS: redpanda:9092
+    ports:
+      - "${KAFKA_CONSOLE_PORT:-8080}:8080"
+
+  # OpenTelemetry LGTM - Grafana + Loki + Tempo + Prometheus + Pyroscope in one
+  # container. This project's OTLP endpoint for traces/logs/metrics, with real
+  # dashboards and queryable backends behind it.
+  #   Grafana:   http://localhost:${OTEL_UI_PORT}   (anonymous admin, no login)
+  #   OTLP gRPC: http://localhost:${OTEL_OTLP_GRPC_PORT}
+  #   OTLP HTTP: http://localhost:${OTEL_OTLP_HTTP_PORT}
+  #
+  # WHY NOT THE ASPIRE DASHBOARD
+  #
+  # The .NET Aspire dashboard is the lighter option, but it only *displays*
+  # telemetry - a bounded in-memory buffer, no query language, no dashboards,
+  # nothing kept across a restart. otel-lgtm persists to the volume below, so a
+  # trace from this morning is still there this afternoon, and PromQL/LogQL/
+  # TraceQL all work against it.
+  #
+  # Both OTLP ports are published because SDKs differ on transport: the .NET and
+  # Go SDKs default to gRPC, while Pydantic Logfire and the DBOS Python SDK
+  # export OTLP/HTTP only, with no protocol switch. Publishing both lets either
+  # kind of client point here without a collector in between.
+  grafana:
+    image: grafana/otel-lgtm:latest
+    container_name: ${PROJECT_NAME}_grafana
+    restart: unless-stopped
+    ports:
+      - "${OTEL_UI_PORT:-3000}:3000"
+      - "${OTEL_OTLP_GRPC_PORT:-4317}:4317"
+      - "${OTEL_OTLP_HTTP_PORT:-4318}:4318"
+    volumes:
+      # One mount covers all five backends: /data holds grafana/, prometheus/,
+      # loki/, tempo/ and pyroscope/.
+      - lgtmdata:/data
+
+# Prefixed with the compose project name above, so these are
+# <PROJECT_NAME>_devstack_pgdata and friends - never shared with another repo
+# even though every project declares a volume called `pgdata`.
+volumes:
+  pgdata:
+  miniodata:
+  mailpitdata:
+  redpandadata:
+  lgtmdata:

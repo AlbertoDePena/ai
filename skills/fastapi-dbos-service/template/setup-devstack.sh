@@ -1,35 +1,23 @@
 #!/usr/bin/env bash
 #
-# Carve this project's slice out of the machine's SHARED local dev stack:
-# its databases + schema, its S3 bucket, its Kafka topic.
+# Create this project's contents inside its OWN local dev stack: the two
+# databases + schema, the S3 bucket, the Kafka topic.
 #
 #   ./setup-devstack.sh          # create what's missing (safe to re-run)
 #   ./setup-devstack.sh --check  # only report what exists, change nothing
 #
-# The shared stack (Postgres, Silo/S3, Redpanda, Mailpit, Grafana) is started
-# once per machine from its own directory - see the local-dev-stack skill - and
-# is shared by every repo. Compose used to do this work automatically when the
-# backing services lived in this project; now that they don't, it lives here.
+# The stack itself (Postgres, Silo/S3, Redpanda, Mailpit, Grafana) is
+# docker-compose.devstack.yml in this repo - a compose project of its own, with
+# its own network, volumes and container names, used by nothing but this project
+# (see the local-dev-stack skill). Start it with `./run-local.sh infra`.
 #
-# Every step is idempotent, so run it again after `docker compose down -v` on
-# the shared stack, or whenever you're unsure.
+# This work is a script rather than a compose side effect because
+# /docker-entrypoint-initdb.d fires on a fresh volume only. Every step here is
+# idempotent instead, so run it again after a `down -v`, after dropping a
+# database by hand, or whenever you're unsure.
 
 set -euo pipefail
 cd "$(dirname "$0")"
-
-# Container names in the shared stack are fixed (only one copy of it ever runs),
-# which is what lets this script address them directly.
-PG_CONTAINER="${PG_CONTAINER:-postgres}"
-S3_CONTAINER="${S3_CONTAINER:-s3}"
-KAFKA_CONTAINER="${KAFKA_CONTAINER:-redpanda}"
-
-# Keep these equal to constants.py (BUCKET_NAME, KAFKA_TOPIC) and the database
-# names in .env / docker-compose.yml.
-BUCKET_NAME="orders-bucket"
-KAFKA_TOPIC="order-events"
-
-CHECK_ONLY=false
-[[ "${1:-}" == "--check" ]] && CHECK_ONLY=true
 
 if [[ ! -f .env ]]; then
   echo "error: .env not found - copy the template: cp .env.example .env" >&2
@@ -41,11 +29,26 @@ set -a
 source .env
 set +a
 
+: "${PROJECT_NAME:?PROJECT_NAME must be set in .env}"
 : "${POSTGRES_USER:?POSTGRES_USER must be set in .env}"
 : "${AWS_ACCESS_KEY_ID:?AWS_ACCESS_KEY_ID must be set in .env}"
 : "${AWS_SECRET_ACCESS_KEY:?AWS_SECRET_ACCESS_KEY must be set in .env}"
 
-# --- the shared stack must be up ---------------------------------------------
+# The dev stack prefixes its container names with PROJECT_NAME, so they are
+# predictable here and still can't collide with another project's stack.
+PG_CONTAINER="${PG_CONTAINER:-${PROJECT_NAME}_postgres}"
+S3_CONTAINER="${S3_CONTAINER:-${PROJECT_NAME}_s3}"
+KAFKA_CONTAINER="${KAFKA_CONTAINER:-${PROJECT_NAME}_redpanda}"
+
+# Keep these equal to constants.py (BUCKET_NAME, KAFKA_TOPIC) and the database
+# names in .env / docker-compose.yml.
+BUCKET_NAME="orders-bucket"
+KAFKA_TOPIC="order-events"
+
+CHECK_ONLY=false
+[[ "${1:-}" == "--check" ]] && CHECK_ONLY=true
+
+# --- this project's dev stack must be up -------------------------------------
 missing=()
 for c in "$PG_CONTAINER" "$S3_CONTAINER" "$KAFKA_CONTAINER"; do
   docker inspect -f '{{.State.Running}}' "$c" 2>/dev/null | grep -q true || missing+=("$c")
@@ -53,17 +56,26 @@ done
 
 if (( ${#missing[@]} )); then
   cat >&2 <<MSG
-error: the shared dev stack isn't running - missing container(s): ${missing[*]}
+error: this project's dev stack isn't running - missing container(s): ${missing[*]}
 
-Start it first (it is shared by every repo, so this is a one-time thing):
+Start it first, from this directory:
 
-    cd ~/Developer/docker && docker-compose up -d
+    ./run-local.sh infra
 
 Then run this script again.
 MSG
   exit 1
 fi
-echo "==> shared dev stack is up ($PG_CONTAINER, $S3_CONTAINER, $KAFKA_CONTAINER)"
+echo "==> dev stack is up ($PG_CONTAINER, $S3_CONTAINER, $KAFKA_CONTAINER)"
+
+# Postgres has a healthcheck; on a cold start it accepts connections only after
+# initdb finishes, so wait for it rather than failing on the first psql.
+for _ in $(seq 1 30); do
+  status="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$PG_CONTAINER")"
+  [[ "$status" == "healthy" || "$status" == "none" ]] && break
+  echo "    waiting for $PG_CONTAINER ($status)"
+  sleep 2
+done
 
 if [[ "$CHECK_ONLY" == true ]]; then
   echo "--- databases ---"
@@ -86,7 +98,7 @@ docker exec -i "$PG_CONTAINER" psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d po
 # --- S3 bucket ----------------------------------------------------------------
 # The alias persists in the container's config, but set it every time so this
 # works on a freshly recreated stack too. localhost inside the s3 container is
-# Silo itself.
+# Silo itself, on its in-container port - never the host's S3_PORT.
 echo "==> ensuring bucket $BUCKET_NAME"
 docker exec -i "$S3_CONTAINER" mc alias set local \
   "http://localhost:9000" "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY" >/dev/null

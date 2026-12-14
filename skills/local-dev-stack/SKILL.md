@@ -1,136 +1,170 @@
 ---
 name: local-dev-stack
-description: Set up and connect repos to the ONE shared local development stack — a single docker-compose project (Postgres 17, Silo for S3, Redpanda + Console, Mailpit, otel-lgtm/Grafana) that runs once per machine and is shared by every application. Use whenever the user wants local backing services, says "set up docker compose", "add the dev stack", "I need Postgres and Kafka locally", "spin up the local containers", "add S3/MinIO locally", "add a local SMTP server", "add Grafana/OTel locally", or needs a new app wired to Postgres/S3/Kafka/SMTP/OTel for development. Also use to give an app its own database, bucket and topics inside the shared stack, or to retire a repo's redundant per-repo compose file in favour of the shared one. Do NOT use for production/deployment compose files or for Dockerfiles that build the app itself.
+description: Scaffold a project's OWN local development stack as a docker-compose project - Postgres 17, Silo (S3-compatible object storage, the maintained MinIO fork), Redpanda + Console (Kafka), Mailpit (SMTP + web UI), and otel-lgtm (Grafana + Loki + Tempo + Prometheus for OTLP traces/logs/metrics) - with its own network, its own volumes and its own container names, so each repo keeps its own state and two projects run side by side on different port lanes. Use whenever the user wants local backing services, says "set up docker compose", "add the dev stack", "I need Postgres and Kafka locally", "spin up the local containers", "add S3/MinIO locally", "add a local SMTP server", "add Grafana/OTel locally", or needs a new app wired to Postgres/S3/Kafka/SMTP/OTel for development. Also use to move a project off a machine-wide shared stack onto its own, or to re-point a stack onto a free port lane when two projects collide. Do NOT use for production/deployment compose files or for Dockerfiles that build the app itself.
 ---
 
-# Shared local dev stack
+# Per-project local dev stack
 
-There is **one** local dev stack per machine. It is started once and shared by
-every repo. Do not scaffold a copy of it into a repo, and do not add app
-services to it.
+Each project gets **its own** stack: its own compose project, its own Docker
+network, its own volumes, its own container names. Nothing is shared between
+repos, so a project's data, containers and lifecycle belong to that project -
+`down -v` in one repo cannot touch another's.
 
-Default location: `~/Developer/docker`. Applications isolate themselves
-logically inside it — their own Postgres database, their own S3 bucket, their
-own Kafka topics — not with their own containers.
-
-Files in `template/`: `docker-compose.yml`, `.env.example`, `README.md`. They
-are literal — no placeholders to substitute. Every `${...}` in the compose file
-is a compose interpolation resolved from `.env` at runtime; leave it alone.
+Files in `template/`: `docker-compose.devstack.yml`, `.env.example`,
+`README.md`. They go at the **repo root**, next to the app's own
+`docker-compose.yml` if it has one, so both compose projects read the same
+single `.env`.
 
 ## What the stack contains
 
-| Service | Container | Host ports |
+| Service | Container | Default host ports |
 |---|---|---|
-| Postgres 17-alpine, persisted | `postgres` | 5432 |
-| Silo — S3-compatible object storage | `s3` | 9000 API, 9001 console |
-| Redpanda (Kafka-compatible) | `redpanda` | 19092 |
-| Redpanda Console | `redpanda_console` | 8080 |
-| Mailpit — SMTP sink + web UI | `mailpit` | 1025 SMTP, 8025 UI |
-| otel-lgtm — Grafana/Loki/Tempo/Prometheus, persisted | `grafana` | 3000 UI, 4317 OTLP gRPC, 4318 OTLP HTTP |
+| Postgres 17-alpine, persisted | `<PROJECT_NAME>_postgres` | 5432 |
+| Silo - S3-compatible object storage | `<PROJECT_NAME>_s3` | 9000 API, 9001 console |
+| Redpanda (Kafka-compatible) | `<PROJECT_NAME>_redpanda` | 19092 |
+| Redpanda Console | `<PROJECT_NAME>_redpanda_console` | 8080 |
+| Mailpit - SMTP sink + web UI | `<PROJECT_NAME>_mailpit` | 1025 SMTP, 8025 UI |
+| otel-lgtm - Grafana/Loki/Tempo/Prometheus, persisted | `<PROJECT_NAME>_grafana` | 3000 UI, 4317 OTLP gRPC, 4318 OTLP HTTP |
 
-Ports and container names are fixed, not parameterized. That is the point of a
-single stack: every repo on the machine can hard-code `localhost:5432` and
-`localhost:19092` and be right.
+**Service** names stay plain (`postgres`, `s3`, `redpanda`, `mailpit`,
+`grafana`) - that is what containers on the network resolve, and it is
+identical in every project. Only the *container* names, the network, the
+volumes and the host ports carry the project's identity.
 
-## Making sure the stack exists and is up
+Postgres, Silo and Redpanda have healthchecks, so an app service added to this
+same compose project can use `depends_on: { condition: service_healthy }`.
 
-1. **Find it.** Check `~/Developer/docker/docker-compose.yml`, then
-   `docker ps --format '{{.Names}}'` for `postgres`, `s3`, `redpanda`,
-   `mailpit`, `grafana`. If the containers are already running, there is
-   nothing to install — skip to *Onboarding an app*.
+## Steps
 
-2. **Create it only if it is missing.** Copy the three `template/` files into
-   `~/Developer/docker/` (confirm the directory with the user if their layout
-   differs), and copy `.env.example` to `.env`. If a `docker-compose.yml`
-   already lives there, read it and merge — report what you are changing before
-   you change it; never overwrite it blind.
+1. **Confirm the repo root.** The two compose files and `.env` live side by
+   side there. If a `docker-compose.devstack.yml` already exists, read it first
+   and merge rather than overwrite - report what you are changing before you
+   change it.
 
-3. **Start it.** `docker-compose up -d` from that directory, then
-   `docker-compose ps`. `up -d` is idempotent — re-running it against an
-   already-healthy stack is a no-op, so it is always safe.
-   - Compose here is the standalone binary: `docker-compose`, not
-     `docker compose`.
-   - A port already in use means something non-stack holds it. Grafana's 3000
-     is the usual culprit (a Node or Vite dev server). Stop the other process
-     rather than moving the stack's port — repos assume these numbers.
+2. **Pick which services to include.** Ask the user, offering all six as the
+   default. Delete the blocks they don't want along with the matching volume,
+   `.env` variables and README rows. Don't leave commented-out services behind.
+   `redpanda-console` goes only where `redpanda` goes.
 
-4. **Git hygiene.** The stack directory keeps `.env` out of version control if
-   it is a repo at all; `.env.example` stays tracked. Never commit real
-   credentials.
+3. **Pick `PROJECT_NAME`.** The repo directory name, lowercased, `-` → `_`
+   (compose project and container names dislike spaces and dots). Confirm it if
+   the directory name is generic (`app`, `src`, `poc`). It is the only identity
+   knob: compose project `<PROJECT_NAME>_devstack`, containers
+   `<PROJECT_NAME>_postgres`…, network `<PROJECT_NAME>_devstack`, volumes
+   `<PROJECT_NAME>_devstack_pgdata`….
 
-## Onboarding an app
+4. **Pick a port lane.** Run `docker ps --format '{{.Names}}\t{{.Ports}}'`. If
+   another project's stack already holds the defaults, shift this one to a free
+   lane (`+100` per lane: Postgres 5532, S3 9100/9101, Mailpit 8125/1125, Kafka
+   19192/8180, otel-lgtm 3100/4417/4418) and say which lane you chose. Move the
+   whole set together. Grafana's 3000 collides most often - a Node or Vite dev
+   server holds it just as happily - so check that one even when no other stack
+   is running. Lanes live only in `.env`; the compose file hard-codes no host
+   port.
 
-This is the common case and usually the whole job. The app repo gets **no
-compose file** — only environment variables.
+5. **Write the files** into the repo root: `docker-compose.devstack.yml`,
+   `.env.example`, the README content (merge it into the repo's own README if it
+   has one rather than dropping a second file), and a `.env` copied from
+   `.env.example` with `PROJECT_NAME`, the lane and the credentials filled in.
 
-1. **Pick a slug** for the app: the repo directory name, lowercased, `-` → `_`.
+6. **Create what the app needs inside the stack** - its database, its bucket,
+   its topics. Put those commands in a re-runnable setup script (the README has
+   the idempotent forms) rather than running them by hand, so they survive a
+   `down -v`. If the project needs roles, a DBOS system database or a cache
+   database, hand off to the `pg-role-provisioning` skill for the SQL instead of
+   inventing it here. The `/docker-entrypoint-initdb.d` mount is the other
+   option and is commented out in the template - it fires on a fresh volume
+   only, so uncomment it only if `./backing` exists and the user wants
+   first-boot-only behaviour.
 
-2. **Create its slice** against the running stack:
-   ```bash
-   docker exec -i postgres psql -U crane_admin -d postgres \
-     -c 'CREATE DATABASE <slug>_main'
+7. **Write the app's config.** Host-side endpoints come from `.env`'s endpoint
+   block (built from the port variables, so a lane change carries through). A
+   containerized app instead joins `<PROJECT_NAME>_devstack` as an external
+   network and uses the service names - README "Apps running inside Docker" has
+   the compose snippet. `OTEL_SERVICE_NAME` is required per service.
 
-   docker exec -i s3 mc alias set local http://localhost:9000 minioadmin minioadmin
-   docker exec -i s3 mc mb --ignore-existing local/<slug>
+8. **Git hygiene.** `.env` goes in `.gitignore`; `.env.example` stays tracked.
+   Never commit real credentials.
 
-   docker exec -i redpanda rpk topic create <slug>.events   # if the app doesn't
-   ```
-   Create only what the app actually uses. If it needs roles, a DBOS system
-   database or a cache database, hand off to the `pg-role-provisioning` skill
-   for the SQL instead of inventing it here.
+9. **Verify.** `docker compose -f docker-compose.devstack.yml config -q`
+   (catches unset variables and syntax), then `up -d` and `ps`. If the user
+   would rather not start containers, stop after `config -q` and say so.
 
-3. **Write the app's `.env`** with the endpoint block from `template/README.md`,
-   substituting the slug. `OTEL_SERVICE_NAME` is required per app — every app
-   reports into the same Grafana and that name is what keeps their traces
-   apart. Use the 4318/`http/protobuf` pair for Pydantic Logfire and the DBOS
-   Python SDK, which have no gRPC exporter.
+10. **Report** the endpoint table with the real ports substituted.
 
-4. **Point the app's README** at the shared stack — "start `~/Developer/docker`
-   once" — rather than documenting per-repo containers.
+## Substitution
 
-## Retiring a per-repo stack
+There is **none**. Every `${...}` in `docker-compose.devstack.yml` is a compose
+interpolation resolved from `.env` at runtime - leave them all alone and set the
+values in `.env` instead. In `README.md` the `${PORT}`/`${PROJECT_NAME}`
+references are documentation, so substitute the real values there.
 
-A repo carrying its own `docker/docker-compose.yml` of the same services is
-redundant now. Migrating it: create the app's database/bucket/topics in the
-shared stack, repoint the app's `.env` at the fixed ports above, then
-`docker-compose down -v` in the old directory and delete it. Dump and restore
-any data the user still wants first — ask before destroying volumes.
+## Moving off a machine-wide shared stack
+
+An earlier version of this skill put one stack in `~/Developer/docker` and had
+every repo share it. To move a repo onto its own: dump anything worth keeping
+(`pg_dump` the app's databases, `mc cp --recursive` its bucket), scaffold as
+above with a free port lane, re-create the databases/bucket/topics, restore, and
+re-point the app's `.env`. Only once **every** repo has moved is the shared
+stack's `docker-compose down -v` safe - it holds every repo's data.
 
 ## Notes
 
-- **`down -v` is machine-wide.** In the shared stack it deletes every repo's
-  databases and buckets. Never run it to fix one app; confirm with the user
-  before running it at all.
-- **Containerized apps join the network, not the ports.** The compose project
-  is named after the stack directory, so its network is `<dir>_default`
-  (`docker_default` for `~/Developer/docker`). An app's own compose file
-  declares that as `external: true` and talks to `postgres:5432`, `s3:9000`,
-  `redpanda:9092`, `mailpit:1025`, `grafana:4317`. Redpanda's
-  `--advertise-kafka-addr` serves host and container clients both.
-  - Renaming or moving the stack directory renames the network and the volumes
-    with it — the volumes are `<dir>_pgdata` and friends, so a move loses the
-    data unless it is migrated. Leave the directory where it is.
+- **One stack per project is the trade.** Each project pays for its own
+  Postgres/Redpanda/Grafana containers (RAM, and a second copy of each image) and
+  must claim its own port lane; in exchange its data cannot be destroyed by
+  another repo's reset, its stack can be thrown away and rebuilt in isolation,
+  its network carries only its own services, and the compose file in the repo
+  describes the whole world the app runs in. Keep stacks stopped when not in use
+  (`down` keeps data) rather than reaching back for a shared one.
+- **`down -v` is per project now** and deletes only that project's databases,
+  buckets and telemetry. It is still destructive - confirm with the user - but
+  no longer machine-wide.
+- **Volumes are namespaced** by the compose project name, so two projects never
+  share data even though both declare a volume called `pgdata`.
+- **Container names are prefixed** with `PROJECT_NAME`, which makes
+  `docker exec -i <project>_postgres psql …` predictable for setup scripts while
+  still never colliding with a sibling project. Keep the prefix; a bare
+  `container_name: postgres` is what forces a machine into one shared stack.
+- **Host ports are the only shared resource left.** They apply to processes on
+  the host only; containers on the stack's network use the in-container ports,
+  which never move with the lane. Redpanda's `--advertise-kafka-addr` carries
+  both, and its external listener advertises `localhost:${KAFKA_PORT}` - so
+  changing `KAFKA_PORT` changes what host clients connect to, not just a port
+  mapping.
 - **Silo, not MinIO or LocalStack.** MinIO's public images are gone
   (`minio/minio` and `minio/mc` 404 on Docker Hub; quay.io requires auth) and
   LocalStack's current images are licence-gated (exit 55 without
-  `LOCALSTACK_AUTH_TOKEN`) with in-memory-only community S3. `pgsty/silo` is
-  the maintained MinIO fork: same S3 API, same `MINIO_*` env vars, same on-disk
-  format, free under AGPLv3, keeps the console, ships `mc`. The compose file is
-  kept comment-light on purpose, so this note is the only thing standing
-  between the next person and reintroducing MinIO — keep it here.
-- **Silo stays pinned** to a dated release. Object-storage tags have moved
-  twice already; `:latest` is the same bet a third time. Use the plain tag, not
+  `LOCALSTACK_AUTH_TOKEN`) with in-memory-only community S3. `pgsty/silo` is the
+  maintained MinIO fork: same S3 API, same `MINIO_*` env vars, same on-disk
+  format, free under AGPLv3, keeps the console, ships `mc`. The compose file
+  carries this rationale in comments - keep it, it is what stops the next person
+  reintroducing MinIO.
+- **Silo stays pinned** to a dated release. Object-storage tags have moved twice
+  already; `:latest` is the same bet a third time. Use the plain tag, not
   `-distroless` (no `mc`, no `sh`).
 - **otel-lgtm, not the Aspire dashboard.** The Aspire dashboard is lighter but
   only *displays* telemetry: a bounded in-memory buffer, no query language, no
   dashboards, nothing kept across a restart. `grafana/otel-lgtm` is one
   container carrying Grafana, Loki, Tempo, Prometheus and Pyroscope with the
-  datasources pre-wired, persists to a volume, and answers
-  PromQL/LogQL/TraceQL. The single `/data` mount covers all five backends.
-- **No healthchecks, by design.** `depends_on: service_healthy` only works
-  inside one compose project, and apps are no longer in this one. An app that
-  needs to wait should retry its own connection on startup.
-- The `fastapi-dbos-service` skill scaffolds onto this stack: its compose file
-  holds only its three app services and attaches to this stack's network as
-  `external: true`. Its `setup-devstack.sh` is the onboarding above, written out
-  per project — read it for a worked example of carving out a slice.
+  datasources pre-wired, persists to a volume, and answers PromQL/LogQL/TraceQL.
+  The single `/data` mount covers all five backends.
+- **Both OTLP ports are published** because SDKs disagree on transport: .NET and
+  Go default to gRPC (4317), while Pydantic Logfire and the DBOS Python SDK
+  export OTLP/HTTP only (4318) with no protocol switch. Apps using those need
+  `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` and the 4318 endpoint. Each
+  service still needs its own `OTEL_SERVICE_NAME` - a project's processes share
+  one Grafana, and that name is what keeps their traces apart.
+- **Adding the app to this compose file is fine** (one project, one network) -
+  give it `depends_on` with `service_healthy` and point it at the service names.
+  Keeping the app in its own `docker-compose.yml` that joins
+  `<PROJECT_NAME>_devstack` as `external: true` is the other shape, and the one
+  the `fastapi-dbos-service` skill uses: it leaves the app's compose file as the
+  part that maps onto what deploys, at the cost of `depends_on` not reaching
+  across projects (`external: true` makes compose refuse to start without the
+  stack, which is the right failure).
+- The `fastapi-dbos-service` skill ships a copy of this stack
+  (`docker-compose.devstack.yml`) alongside its three app services. If the user
+  is scaffolding that service, use that skill - don't add a second stack. This
+  skill stays the source of truth for the backing services; keep the two copies
+  in sync.
