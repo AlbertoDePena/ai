@@ -655,7 +655,7 @@ Flip `DEV_MODE=false` on the `api` service in `docker-compose.yml` and provide
 | Env var | Local (the dev stack + `.env`) | Prod |
 |---|---|---|
 | `S3_ENDPOINT_URL` | `http://s3:9000` | unset (real AWS) |
-| `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | `minioadmin` / `minioadmin` (the dev stack's Silo root creds) | unset (use IAM role) |
+| `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | `s3_admin` / `minioadmin` (the dev stack's Silo root creds) | unset (use IAM role) |
 | `S3_FORCE_PATH_STYLE` | `true` | `false` |
 | `DBOS_DATABASE_URL` (worker + consumer + api) | `postgres:5432/orders_api_dbos` | your RDS/Aurora Postgres instance - the **same** database for all three |
 | `APP_DATABASE_URL` (consumer + api) | `postgres:5432/orders_api_main` | your RDS/Aurora Postgres instance |
