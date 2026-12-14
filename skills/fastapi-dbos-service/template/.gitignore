@@ -10,5 +10,6 @@ __pycache__/
 # Claude Code local settings (machine-specific)
 .claude/settings.local.json
 
-# Local port remapping when two projects collide on 8000-8002 (see README)
+# Personal one-off port remapping (the normal fix is a port lane in .env - see
+# README "Running alongside another project")
 docker-compose.override.yml

@@ -96,18 +96,21 @@ so the app talks plain S3 through `s3.py` and nothing is Silo-specific - moving
 to real S3 is an env change (`S3_ENDPOINT_URL` unset,
 `S3_FORCE_PATH_STYLE=false`, IAM role for creds).
 
-- The image, its pinning and its volume belong to the **shared dev stack**, not
-  to this project - see the local-dev-stack skill. In the shared stack the
-  container and service are both named `s3`, which is why this project addresses
-  it as `http://s3:9000` in containers and `http://localhost:9000` on the host.
-- `.env`'s `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` must equal that stack's
-  `MINIO_ROOT_USER`/`MINIO_ROOT_PASSWORD`. Silo enforces key >= 3 and secret
-  >= 8 characters.
-- Blobs **persist** on the shared stack's volume. `down -v` over there clears
-  every repo's buckets, not just this one's.
+- The image, its pinning and its volume belong to `docker-compose.devstack.yml`
+  - this project's own dev stack, maintained by the local-dev-stack skill. The
+  service there is `s3` (the container `${PROJECT_NAME}_s3`), which is why this
+  project addresses it as `http://s3:9000` in containers and
+  `http://localhost:$S3_PORT` on the host.
+- `.env`'s `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` default to
+  `MINIO_ROOT_USER`/`MINIO_ROOT_PASSWORD`, which start that container - one copy
+  of the secret, used from both ends. Silo enforces key >= 3 and secret >= 8
+  characters.
+- Blobs **persist** on the `${PROJECT_NAME}_devstack_miniodata` volume, which
+  belongs to this project alone - `down -v` on the devstack project clears this
+  project's buckets and no one else's.
 - The bucket is created by `./setup-devstack.sh` (`mc mb --ignore-existing`
   inside the `s3` container), never by the app at startup.
-- Browse via the web console on :9001, or `mc` inside the container.
+- Browse via the web console on `$S3_CONSOLE_PORT`, or `mc` inside the container.
 
 ## Databases
 
@@ -150,45 +153,58 @@ provisioning) decides the schema, so nothing is tied to a schema name.
 Services **fail fast** if their database is missing - provisioning is a
 prerequisite (`backing/init-db.sql` via `./setup-devstack.sh` locally; the
 `pg-role-provisioning` skill for real environments), not an app responsibility. Same for the S3 bucket:
-`./setup-devstack.sh` creates it with `mc` inside the shared stack's `s3`
+`./setup-devstack.sh` creates it with `mc` inside the dev stack's `s3`
 container, never the app at startup.
 
 ## Compose, config & networking
 
-- **This project is the three app services only.** `docker-compose.yml` holds
-  `api`, `worker` and `consumer`; the backing services (Postgres, Silo/S3,
-  Redpanda + Console, Mailpit, otel-lgtm) are the machine's **shared** dev
-  stack, a separate compose project started once and used by every repo. This
-  project attaches to that stack's network as `external: true`
-  (`${DEVSTACK_NETWORK:-docker_default}`, named after the stack's directory).
+- **Two compose projects, one repo, one `.env`.** `docker-compose.yml` holds the
+  three app services (`api`, `worker`, `consumer`);
+  `docker-compose.devstack.yml` holds this project's **own** backing services
+  (Postgres, Silo/S3, Redpanda + Console, Mailpit, otel-lgtm) as a separate
+  compose project with its own network, volumes and container names. The app
+  file attaches to that network as `external: true`
+  (`${PROJECT_NAME}_devstack`). Keep the split: the app file is the part that
+  maps onto what deploys, and the devstack file has no counterpart in prod.
   App services get no `restart` policy and no `container_name` (fail-fast
-  visibility, and `--scale worker=3` must work).
+  visibility, and `--scale worker=3` must work); the backing ones get both,
+  prefixed with `PROJECT_NAME` so `docker exec` is predictable.
+- **`PROJECT_NAME` is the one identity knob.** It names both compose projects,
+  the containers, the network and the volume prefix. It is NOT the DBOS app name
+  (`APP_NAME` in `constants.py`), which identifies the DBOS app across its
+  processes.
+- **Host ports are a lane.** Every published port is a `.env` variable so two
+  projects' stacks can run at once; shift the whole set by +100. In-container
+  ports never move (`postgres:5432`, `redpanda:9092`), and `KAFKA_PORT` is also
+  what Redpanda advertises to host clients.
 - **No `depends_on` on the backing services** - compose can only express that
-  within one project. The app services fail fast on a missing dependency, which
-  is the behaviour to want; start the shared stack first.
-- **`./setup-devstack.sh` does what compose used to do implicitly**: the two
-  databases + schema (`backing/init-db.sql`, now applied with `psql`, not
-  mounted into `/docker-entrypoint-initdb.d/`), the S3 bucket, the Kafka topic.
-  Every step is idempotent, so re-run it freely.
-- **Credentials must match the shared stack's `.env`**, because this project
-  connects to that stack rather than configuring it.
+  within one project, and the dev stack is its own. The app services fail fast
+  on a missing dependency, which is the behaviour to want; start the dev stack
+  first (`./run-local.sh infra`).
+- **`./setup-devstack.sh` does what compose cannot do repeatably**: the two
+  databases + schema (`backing/init-db.sql`, applied with `psql` rather than
+  mounted into `/docker-entrypoint-initdb.d/`, which fires on a fresh volume
+  only), the S3 bucket, the Kafka topic. Every step is idempotent, so re-run it
+  freely - after a `down -v`, or whenever something is missing.
+- **Credentials are stated once in `.env`**: the same values configure the
+  dev-stack containers and authenticate the apps against them.
 - All env comes from `.env` (gitignored; copy `.env.example`). Compose
   interpolates credentials from it with `${VAR:?...}` (fails loudly if unset);
-  secrets are never hardcoded in the compose file.
+  secrets are never hardcoded in either compose file.
 - **Percent-encode passwords used in URLs.** `POSTGRES_PASSWORD` is the raw
   value Postgres wants; `POSTGRES_PASSWORD_URLENC` is the same password encoded
   for the `postgresql://` URLs. A bare `@` in a password silently breaks URL
   parsing. Keep them in sync.
-- **Host vs in-network addressing differ.** Containers use the shared stack's
+- **Host vs in-network addressing differ.** Containers use the dev stack's
   service names (`postgres`, `s3`, `redpanda`, `mailpit`, `grafana`); host runs
-  (`run-local.sh`) use its published ports. Redpanda is asymmetric:
-  `redpanda:9092` in-network, `localhost:19092` on the host (internal vs
-  external advertised listener).
-- Only `8000-8002` are published from this project now, so it no longer collides
-  with the backing ports. Two projects scaffolded from this template still
-  collide with each other on 8000-8002; the fix is a
-  `docker-compose.override.yml` using `!override` on `ports` (plain lists get
-  appended, not replaced) - see README.
+  (`run-local.sh`) use the published ports of this project's lane. Redpanda is
+  asymmetric: `redpanda:9092` in-network, `localhost:$KAFKA_PORT` on the host
+  (internal vs external advertised listener).
+- **Two projects collide only on published ports.** Give the second one a lane
+  in its `.env` (`+100` across the whole set, app ports included) rather than
+  reaching for a `docker-compose.override.yml`; the override file is still
+  gitignored for one-off personal remappings, and `ports:` needs `!override`
+  there because plain lists are appended, not replaced.
 
 ## Metrics
 
@@ -286,8 +302,8 @@ cut the lifespan shutdown off mid-drain.
 ## Local workflow
 
 ```bash
-cp .env.example .env            # first time; match the shared stack's .env
-./run-local.sh infra            # start the shared dev stack (no-op if already up)
+cp .env.example .env            # first time; set PROJECT_NAME and a port lane
+./run-local.sh infra            # start this project's dev stack (no-op if up)
 ./setup-devstack.sh             # databases + schema, bucket, topic (idempotent)
 ./migrate.sh                    # app-DB schema (dbmate, after the DBs exist)
 docker compose up -d --build    # the three app services
@@ -295,17 +311,18 @@ docker compose up -d --build    # the three app services
 #     ./run-local.sh {api|worker|consumer}
 ```
 
-`./setup-devstack.sh --check` reports what exists without changing anything. If
-the shared stack is ever reset with `down -v`, re-run `setup-devstack.sh` and
-`migrate.sh` - note that reset wipes EVERY repo's data, not just this one's. If
-`docker compose` isn't a plugin on this machine, use the standalone
-`docker-compose` (run-local.sh detects both).
+`./setup-devstack.sh --check` reports what exists without changing anything.
+`docker compose -f docker-compose.devstack.yml down -v` throws the stack's data
+away - this project's only, nothing else on the machine - after which re-run
+`setup-devstack.sh` and `migrate.sh`. If `docker compose` isn't a plugin on this
+machine, use the standalone `docker-compose` (run-local.sh detects both).
 
 Python 3.12 (matches the container); PEP 604 `X | None` syntax is used.
 
 ## Namespace knobs (when templating this)
 
-Change these together to re-theme the demo: the compose project `name:`, DB
+Change these together to re-theme the demo: `PROJECT_NAME` in `.env` (which
+names both compose projects, the containers, the network and the volumes), DB
 names (`orders_api_main`, `orders_api_dbos`), the `crane` schema +
 search_path (in `.env`, `backing/init-db.sql`), the bucket name and Kafka topic
 (in `constants.py` AND `setup-devstack.sh`), OTel service names

@@ -1,15 +1,15 @@
--- Minimal local provisioning for this project's slice of the SHARED dev stack -
--- NOT the full role model. Production uses the pg-role-provisioning skill; this
--- is a convenience stand-in so a new checkout is turnkey.
+-- Minimal local provisioning for this project's dev-stack Postgres - NOT the
+-- full role model. Production uses the pg-role-provisioning skill; this is a
+-- convenience stand-in so a new checkout is turnkey.
 --
 -- Applied by ./setup-devstack.sh:
---     docker exec -i postgres psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" \
---       -d postgres < backing/init-db.sql
+--     docker exec -i "${PROJECT_NAME}_postgres" psql -v ON_ERROR_STOP=1 \
+--       -U "$POSTGRES_USER" -d postgres < backing/init-db.sql
 --
--- It is NOT mounted into /docker-entrypoint-initdb.d/ any more. The Postgres
--- container belongs to the shared stack, which every repo uses, so no single
--- project gets to run scripts at its first init. Run the script instead - which
--- also means this is re-runnable rather than first-boot-only.
+-- Deliberately NOT mounted into /docker-entrypoint-initdb.d/, even though the
+-- Postgres volume belongs to this project alone and the mount would work: that
+-- hook fires on a FRESH volume only. Applying the file with psql instead makes
+-- it re-runnable - after a `down -v`, or when a database was dropped by hand.
 --
 -- Every statement below is idempotent, so applying it twice is a no-op. CREATE
 -- DATABASE has no IF NOT EXISTS, hence the \gexec guard: the SELECT yields the
@@ -17,13 +17,13 @@
 -- query returned (nothing, when it already exists).
 --
 -- CURRENT_USER rather than a hardcoded role name, so this stays correct
--- whatever POSTGRES_USER the shared stack runs as.
+-- whatever POSTGRES_USER the dev stack runs as.
 
 -- Naming follows the pg-role-provisioning skill: <app>_main, <app>_cache
 -- and <app>_dbos - every name derived from the <app> base carries a
 -- suffix. This stack uses two of the three - there is no cache here.
--- Those suffixes are also what keeps this project's databases distinct from
--- every other project's in the one shared Postgres.
+-- Nothing sits on the bare <app>, so a connection string left on it fails to
+-- connect rather than landing somewhere unprovisioned.
 
 -- The application database - our own tables (the read model).
 SELECT 'CREATE DATABASE orders_api_main'

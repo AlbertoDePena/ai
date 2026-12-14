@@ -5,7 +5,7 @@ A small order-processing service built from:
 | Component | Role |
 |---|---|
 | **FastAPI** (`api`) | HTTP API + dashboard; accepts orders and enqueues them for processing |
-| **Silo** | S3-compatible object storage where order blobs are written and updated; a maintained fork of open-source MinIO, same API as real S3 (from the shared dev stack) |
+| **Silo** | S3-compatible object storage where order blobs are written and updated; a maintained fork of open-source MinIO, same API as real S3 (from this project's dev stack) |
 | **DBOS** (backed by Postgres) | Durable workflow queue - survives worker crashes and resumes from the last completed step instead of losing or reprocessing an order |
 | **Redpanda** | Kafka-wire-compatible broker; an `order.processed` business event is published after each order finishes |
 | **Consumer** (`consumer.py`) | DBOS Kafka consumer: `@DBOS.kafka_consumer` starts one durable workflow per `order.processed` event, which projects it into Postgres and notifies a downstream REST API |
@@ -42,14 +42,21 @@ All three processes export OTel traces/metrics/logs -> otel-lgtm (Tempo/Loki/Pro
 
 ## Run it
 
-**This project is the three app processes** (`api`, `worker`, `consumer`). The backing
-services they need - Postgres, Silo for S3, Redpanda + Console, Mailpit, otel-lgtm - are the
-machine's **shared local dev stack**: one compose project, started once, used by every repo.
-This project attaches to that stack's network and addresses it by service name (`postgres`,
-`s3:9000`, `redpanda:9092`, `mailpit`, `grafana:4317`).
+Two compose projects live in this repo, reading one shared `.env`:
 
-**Prerequisites:** Docker, the shared dev stack running (`cd ~/Developer/docker &&
-docker-compose up -d`), and [dbmate](https://github.com/amacneil/dbmate#installation) on
+- **`docker-compose.devstack.yml`** - this project's **own** local dev stack: Postgres, Silo
+  for S3, Redpanda + Console, Mailpit, otel-lgtm. Its own network, its own volumes, its own
+  container names (all prefixed with `PROJECT_NAME`), so its data belongs to this repo and
+  nothing else on the machine can delete it.
+- **`docker-compose.yml`** - the three app processes (`api`, `worker`, `consumer`). They
+  attach to the dev stack's network and address it by service name (`postgres`, `s3:9000`,
+  `redpanda:9092`, `mailpit`, `grafana:4317`).
+
+The split is deliberate: the app file is the part that maps onto what deploys (in prod the
+backing services become RDS/Aurora, S3, MSK/Redpanda Cloud, SES and a collector), and the
+devstack file simply has no counterpart there.
+
+**Prerequisites:** Docker and [dbmate](https://github.com/amacneil/dbmate#installation) on
 your PATH (a standalone binary - `brew install dbmate`).
 
 > **`docker compose` vs `docker-compose`.** Compose ships either as a `docker` CLI plugin
@@ -64,23 +71,26 @@ your PATH (a standalone binary - `brew install dbmate`).
 
 1. Create your env file:
    ```bash
-   cp .env.example .env   # defaults match the shared stack's defaults; edit if yours differ
+   cp .env.example .env   # works as shipped; set PROJECT_NAME and a port lane
    ```
-   The credentials in it must **match the shared stack's own `.env`** - this project connects
-   to that stack, it doesn't configure it.
-2. Make sure the shared dev stack is up, then carve out this project's slice:
+   One `.env` serves both compose projects and the scripts. `PROJECT_NAME` names the compose
+   projects, the containers, the network and the volumes; the `*_PORT` variables are this
+   project's **port lane** - if another project's stack already holds 5432/9000/3000/8000,
+   shift the whole set by +100 (see the comments in `.env.example`).
+2. Start this project's dev stack, then create what the app needs inside it:
    ```bash
-   ./run-local.sh infra    # `docker-compose up -d` in the shared stack's directory (no-op if up)
+   ./run-local.sh infra    # docker compose -f docker-compose.devstack.yml up -d (no-op if up)
    ./setup-devstack.sh     # this project's databases, schema, bucket and topic
    ```
    `setup-devstack.sh` applies `backing/init-db.sql`, which creates both databases -
    `orders_api_main` (the application DB) and `orders_api_dbos` (the DBOS system DB, shared by
    the worker and the consumer) - plus the `crane` schema and its `search_path`; then it
    creates the `orders-bucket` bucket and the `order-events` topic. Every step is idempotent,
-   so re-run it any time (`--check` reports without changing anything). That SQL is a minimal
-   local stand-in for provisioning; real environments use the `pg-role-provisioning` skill.
-   Either way the services **fail if their database is missing** - provisioning is a
-   prerequisite, not an app job.
+   so re-run it any time (`--check` reports without changing anything) - which is why it is a
+   script and not a `/docker-entrypoint-initdb.d` mount, since that fires on a fresh volume
+   only. That SQL is a minimal local stand-in for provisioning; real environments use the
+   `pg-role-provisioning` skill. Either way the services **fail if their database is
+   missing** - provisioning is a prerequisite, not an app job.
 3. Apply the application-DB schema with dbmate (DBOS migrates its own system DB itself):
    ```bash
    ./migrate.sh          # runs `dbmate up` against orders_api_main (see "Migrations" below)
@@ -90,17 +100,19 @@ your PATH (a standalone binary - `brew install dbmate`).
    docker compose up -d --build
    ```
 
-> **`external: true` means the stack must already be up.** If it isn't, compose stops with
-> `network docker_default declared as external, but could not be found`. That is the intended
-> failure - start the shared stack and try again. There is no `depends_on` on the backing
-> services either: compose can only express that within one project, so these services instead
-> fail fast and visibly on a missing dependency.
+> **`external: true` means the dev stack must already be up.** If it isn't, compose stops with
+> `network orders_api_devstack declared as external, but could not be found`. That is the
+> intended failure - run `./run-local.sh infra` and try again. There is no `depends_on` on the
+> backing services either: compose can only express that within one project, and the dev stack
+> is a project of its own, so these services instead fail fast and visibly on a missing
+> dependency.
 
-> **Credentials come from `.env`.** They aren't hardcoded in `docker-compose.yml` - compose
-> interpolates them from `.env`, which it loads automatically (no flag needed). Only the
-> secrets come from there; the in-network hostnames (`postgres`, `s3`, `redpanda`, ...) stay
-> literal in the compose file, since they differ from `.env`'s host-side values (`localhost`,
-> `19092`, ...). If `.env` is missing or incomplete, compose stops with `required variable
+> **Credentials come from `.env`.** They aren't hardcoded in either compose file - compose
+> interpolates them from `.env`, which it loads automatically (no flag needed), and the same
+> values both configure the dev-stack containers and authenticate the apps against them. Only
+> the secrets come from there; the in-network hostnames (`postgres`, `s3`, `redpanda`, ...)
+> stay literal in the app compose file, since they differ from `.env`'s host-side values
+> (`localhost` and the port lane). If `.env` is missing or incomplete, compose stops with `required variable
 > POSTGRES_PASSWORD is missing a value: set it in .env` rather than starting with blank
 > credentials. `.env` is gitignored, so it never lands in version control.
 
@@ -111,6 +123,10 @@ your PATH (a standalone binary - `brew install dbmate`).
 > `POSTGRES_PASSWORD_URLENC` (what the URLs use). Keep the two in sync; `.env.example` has the
 > encoding table.
 
+Everything below is on the **default port lane**; on a shifted lane add the offset (the ports
+are `.env`'s `API_PORT`, `OTEL_UI_PORT`, `S3_CONSOLE_PORT`, `KAFKA_CONSOLE_PORT`,
+`MAILPIT_UI_PORT`).
+
 - **API**: http://localhost:8000/dashboard (health at http://localhost:8000/health)
 - **Worker health**: http://localhost:8001/health - returns the queue it's serving, and 503 if
   it can't reach the system database or the queue isn't registered
@@ -119,7 +135,7 @@ your PATH (a standalone binary - `brew install dbmate`).
   are in Tempo, logs in Loki, metrics in Prometheus, all pre-wired as datasources
 - **Silo console** (browse the bucket): http://localhost:9001 - sign in with the
   `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` from `.env`
-  (the shared stack's root credentials)
+  (the dev stack's Silo root credentials)
 - **Redpanda Console**: http://localhost:8080 (inspect the `order-events` topic to watch messages land)
 - **Mailpit**: http://localhost:8025 (watch the confirmation emails the worker sends)
 
@@ -182,36 +198,39 @@ within a trace.)
 
 ### Running alongside another project
 
-The backing ports (5432, 9000, 9001, 8080, 1025, 8025, 3000, 4317, 4318) belong to the shared
-stack, so this project no longer competes for them - sharing them is the whole point. It does
-still publish **8000-8002** for the three app services, so a second project scaffolded from
-this template collides there. Two ways out:
+Containers, networks and volumes are all prefixed with `PROJECT_NAME`, so two projects never
+collide there. **Published host ports are the exception** - they are the one machine-wide
+resource - so give each project its own lane in `.env` and move the whole set together:
 
-- **Stop the other project's app services**, then `docker compose up -d` here.
-- **Move this project's app ports** with a `docker-compose.override.yml` next to
-  `docker-compose.yml`. Compose merges it automatically, so no flags and no edits to the
-  checked-in file (add it to `.gitignore` if the offsets are personal to your machine):
+```
+# lane 1 (+100): this project's .env
+POSTGRES_PORT=5532
+S3_PORT=9100
+S3_CONSOLE_PORT=9101
+MAILPIT_UI_PORT=8125
+MAILPIT_SMTP_PORT=1125
+KAFKA_PORT=19192
+KAFKA_CONSOLE_PORT=8180
+OTEL_UI_PORT=3100
+OTEL_OTLP_GRPC_PORT=4417
+OTEL_OTLP_HTTP_PORT=4418
+API_PORT=8100
+WORKER_PORT=8101
+CONSUMER_PORT=8102
+```
 
-  ```yaml
-  # docker-compose.override.yml
-  services:
-    api:
-      ports: !override ["18000:8000"]
-    worker:
-      ports: !override ["18001:8001"]
-    consumer:
-      ports: !override ["18002:8002"]
-  ```
+Nothing else changes: the host-side URLs in `.env` are built from those variables, the
+in-container addresses (`postgres:5432`, `redpanda:9092`) never move, and `run-local.sh` binds
+the same app ports the containers publish. `docker ps --format '{{.Names}}\t{{.Ports}}'` shows
+what is already taken; Grafana's 3000 is the usual collision, often with a Node or Vite dev
+server rather than another stack.
 
-  **`!override` is required.** Without it compose *appends* to the port list rather than
-  replacing it, so the original binding stays and the conflict remains.
+Database, bucket and topic names are per project too, but they now live in a Postgres that
+belongs to this project alone, so they only have to be distinct from each other - the
+`<app>_main`/`<app>_dbos` convention is about naming, not isolation.
 
-Two projects on the shared stack also need **distinct database, bucket and topic names** - that
-is what keeps their data apart now that the server is shared. The `<app>_main`/`<app>_dbos`
-suffix convention does this as long as each project picks its own `<app>` base.
-
-Container names are left to Compose (it prefixes them with the project name) precisely so two
-projects don't collide on names as well as ports.
+The simplest alternative is still to `docker compose -f docker-compose.devstack.yml down` the
+other project's stack while you work on this one; `down` keeps its data.
 
 ### Resetting
 
@@ -224,47 +243,57 @@ just running it again:
 ./migrate.sh                 # re-apply the app schema if the DB was recreated
 ```
 
-To wipe only **this project's** data, drop its databases and bucket and run the setup again:
+To start completely clean, throw the whole dev stack away - the volumes belong to this project
+alone, so nothing else on the machine is affected:
 
 ```bash
-docker exec -i postgres psql -U "$POSTGRES_USER" -d postgres \
-  -c 'DROP DATABASE IF EXISTS orders_api_main' \
-  -c 'DROP DATABASE IF EXISTS orders_api_dbos'
-docker exec -i s3 mc rb --force local/orders-bucket
+docker compose -f docker-compose.devstack.yml down -v   # deletes THIS project's data only
+./run-local.sh infra
 ./setup-devstack.sh && ./migrate.sh
 ```
 
-> **Don't reach for `docker compose down -v` on the shared stack.** Over there it deletes
-> every repo's databases and buckets, not just this project's. In this project's own directory
-> `down -v` is harmless - these three services have no volumes.
+Or drop just the databases and bucket, leaving the stack running:
+
+```bash
+source .env
+docker exec -i "${PROJECT_NAME}_postgres" psql -U "$POSTGRES_USER" -d postgres \
+  -c 'DROP DATABASE IF EXISTS orders_api_main' \
+  -c 'DROP DATABASE IF EXISTS orders_api_dbos'
+docker exec -i "${PROJECT_NAME}_s3" mc rb --force local/orders-bucket
+./setup-devstack.sh && ./migrate.sh
+```
+
+> `down -v` in the app project (`docker compose down -v`) is harmless either way - the three
+> app services have no volumes of their own.
 
 (The DBOS system database is the forgiving one - DBOS creates its own tables in it if missing.
 Only the application database is strictly provisioned out of band.)
 
 ## Run locally (no containers)
 
-You can run `api`, `worker`, and `consumer` straight on the host while the shared stack stays
-in Docker - handy for a debugger, breakpoints, or `--reload`. The addressing differs from the
-containers: you use the stack's **host-published ports**, and Redpanda in particular flips to
-`localhost:19092` (its external listener) rather than the in-network `redpanda:9092`. Those
-values are what `.env` holds, and `run-local.sh` sources it.
+You can run `api`, `worker`, and `consumer` straight on the host while the dev stack stays in
+Docker - handy for a debugger, breakpoints, or `--reload`. The addressing differs from the
+containers: you use the stack's **host-published ports** (this project's lane), and Redpanda in
+particular flips to `localhost:$KAFKA_PORT` (its external listener) rather than the in-network
+`redpanda:9092`. Those values are what `.env` holds, and `run-local.sh` sources it.
 
 ```bash
-./run-local.sh infra     # start the shared dev stack (no-op if already running)
-./run-local.sh api       # terminal 1: API + dashboard on :8000
-./run-local.sh worker    # terminal 2: DBOS queue worker (+ /health) on :8001
-./run-local.sh consumer  # terminal 3: DBOS Kafka consumer (+ /health) on :8002
+./run-local.sh infra     # start this project's dev stack (no-op if already running)
+./run-local.sh api       # terminal 1: API + dashboard on :$API_PORT
+./run-local.sh worker    # terminal 2: DBOS queue worker (+ /health) on :$WORKER_PORT
+./run-local.sh consumer  # terminal 3: DBOS Kafka consumer (+ /health) on :$CONSUMER_PORT
 ```
 
-`infra` runs `docker compose up -d` in the **shared stack's** directory - `$DEVSTACK_DIR`,
-default `~/Developer/docker` - not in this project; the backing services don't live here any
-more. `run-local.sh` creates the `.venv` and installs requirements on first run, then execs the
-process. `DEV_MODE=true` in `.env` authenticates you as a local dev user, so no Azure vars are
-needed.
+`infra` is `docker compose -f docker-compose.devstack.yml up -d` run for you - the dev stack is
+a separate compose project, so it needs the `-f`. `run-local.sh` creates the `.venv` and
+installs requirements on first run, then execs the process, binding the same port the
+container would publish so a shifted lane applies either way. `DEV_MODE=true` in `.env`
+authenticates you as a local dev user, so no Azure vars are needed.
 
-`.env`'s `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` must match the shared stack's
-`MINIO_ROOT_USER`/`MINIO_ROOT_PASSWORD`; so must `POSTGRES_USER`/`POSTGRES_PASSWORD`. They are
-that stack's credentials, and this project only consumes them.
+`.env`'s `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` default to the Silo root credentials
+(`MINIO_ROOT_USER`/`MINIO_ROOT_PASSWORD`) defined just above them, so there is one copy of each
+secret: the same values configure the dev-stack containers and authenticate the apps against
+them.
 
 > **Python version:** the code uses PEP 604 (`X | None`) syntax and targets the container's
 > Python 3.12. It also runs on 3.9 (macOS system Python) because `kafka.py` defers annotation
@@ -273,22 +302,22 @@ that stack's credentials, and this project only consumes them.
 
 ## Networking
 
-**In containers**, the three app services attach to the shared stack's network
-(`${DEVSTACK_NETWORK:-docker_default}`, declared `external: true`) and reach it by
-service-name DNS:
+**In containers**, the three app services attach to this project's dev-stack network
+(`${PROJECT_NAME}_devstack`, declared `external: true`) and reach it by service-name DNS:
 
-| Service | In container (shared stack's network) | On the host (`.env`) |
+| Service | In container (dev-stack network) | On the host (`.env`) |
 |---|---|---|
-| Postgres | `postgres:5432` | `localhost:5432` |
-| S3 (Silo) | `s3:9000` | `localhost:9000` |
-| Redpanda | `redpanda:9092` | `localhost:19092` |
-| SMTP (Mailpit) | `mailpit:1025` | `localhost:1025` |
-| OTLP gRPC (otel-lgtm) | `grafana:4317` | `localhost:4317` |
-| Grafana UI | `grafana:3000` | `localhost:3000` |
+| Postgres | `postgres:5432` | `localhost:${POSTGRES_PORT}` |
+| S3 (Silo) | `s3:9000` | `localhost:${S3_PORT}` |
+| Redpanda | `redpanda:9092` | `localhost:${KAFKA_PORT}` |
+| SMTP (Mailpit) | `mailpit:1025` | `localhost:${MAILPIT_SMTP_PORT}` |
+| OTLP gRPC (otel-lgtm) | `grafana:4317` | `localhost:${OTEL_OTLP_GRPC_PORT}` |
+| Grafana UI | `grafana:3000` | `localhost:${OTEL_UI_PORT}` |
 
-Those names are the shared stack's **service** names, which there double as container names.
-The network is named after that stack's directory (`docker_default` for `~/Developer/docker`);
-point `DEVSTACK_NETWORK` elsewhere if yours differs.
+The left column is the dev stack's **service** names - identical in every project scaffolded
+this way, and unaffected by the port lane. Only the *container* names carry the project prefix
+(`${PROJECT_NAME}_postgres`, and so on), which is what `docker exec` and `setup-devstack.sh`
+use. The network is `${PROJECT_NAME}_devstack`, created by `docker-compose.devstack.yml`.
 
 Two databases live on the same Postgres host above - different databases, not different
 servers: the application DB (`orders_api_main`) and the DBOS system DB (`orders_api_dbos`), which the
@@ -298,10 +327,12 @@ See "Why one DBOS system database" below.
 
 Redpanda is the one that isn't symmetric. **In a container** it must be reached on-network at
 `redpanda:9092` - it advertises its internal listener as `redpanda:9092`, resolvable only for
-containers on that network. **On the host** you use `localhost:19092` - its external
-listener is published on the host as `:19092` and advertises `localhost:19092`, which resolves
-from the host but is unreachable from inside another container. Everything else is just the
-service name vs. its host-published port.
+containers on that network. **On the host** you use `localhost:$KAFKA_PORT` (19092 on the
+default lane) - its external listener advertises exactly that, which resolves from the host but
+is unreachable from inside another container. That makes `KAFKA_PORT` more than a port mapping:
+`docker-compose.devstack.yml` feeds it to `--advertise-kafka-addr`, so changing the lane
+changes what host clients are told to connect to. Everything else is just the service name vs.
+its host-published port.
 
 ## How it works
 
@@ -320,37 +351,41 @@ existing MinIO data directory can be used as-is.
 `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` env vars (let the Fargate task's IAM role supply
 credentials), and set `S3_FORCE_PATH_STYLE=false`. No code changes.
 
-**Credentials.** `.env`'s AWS keys are the shared stack's Silo root credentials
-(`MINIO_ROOT_USER`/`MINIO_ROOT_PASSWORD` over there), so copy them rather than inventing them.
+**Credentials.** `.env`'s AWS keys default to `MINIO_ROOT_USER`/`MINIO_ROOT_PASSWORD`, which
+are what the Silo container is started with - one copy of the secret, used from both ends.
 Silo validates their length at startup and exits with
 `MINIO_ROOT_USER length should be at least 3, and MINIO_ROOT_PASSWORD length at least 8
 characters` if they're too short - so `test`/`test` won't do.
 
-**Browsing blobs.** Silo keeps MinIO's web console: http://localhost:9001, signing in with
-those same credentials. The `mc` CLI also ships inside the image - the container is named `s3`
-in the shared stack, so address it directly rather than through this project's compose:
+**Browsing blobs.** Silo keeps MinIO's web console: http://localhost:9001 (or `$S3_CONSOLE_PORT`
+on a shifted lane), signing in with those same credentials. The `mc` CLI also ships inside the
+image, in the dev stack's `s3` service - `${PROJECT_NAME}_s3` as a container:
 
 ```bash
-docker exec -i s3 mc alias set local http://localhost:9000 "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY"
-docker exec -i s3 mc ls --recursive local/orders-bucket
-docker exec -i s3 mc cat local/orders-bucket/orders/<id>.json
+source .env
+docker exec -i "${PROJECT_NAME}_s3" mc alias set local http://localhost:9000 "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY"
+docker exec -i "${PROJECT_NAME}_s3" mc ls --recursive local/orders-bucket
+docker exec -i "${PROJECT_NAME}_s3" mc cat local/orders-bucket/orders/<id>.json
 ```
 
+(`localhost:9000` inside that container is Silo itself on its in-container port, never the
+host's `S3_PORT`.)
+
 **The bucket** is created by `./setup-devstack.sh` with `mc mb --ignore-existing` inside that
-same container - the shared stack holds every project's buckets, so each project creates its
-own. Nothing gates the app services on it existing; run the setup script before the first
-order.
+same container, not by the app at startup. Nothing gates the app services on it existing; run
+the setup script before the first order.
 
-**Blobs persist.** Silo writes to a real filesystem, so the shared stack's volume keeps objects
-across container restarts and `down` / `up` cycles. Only a `down -v` over there clears them -
-and that clears every repo's buckets, so drop just this project's with
-`docker exec -i s3 mc rb --force local/orders-bucket` instead.
+**Blobs persist.** Silo writes to a real filesystem, so the dev stack's
+`${PROJECT_NAME}_devstack_miniodata` volume keeps objects across container restarts and
+`down` / `up` cycles. `docker compose -f docker-compose.devstack.yml down -v` clears them -
+this project's only - or drop just the bucket with
+`docker exec -i "${PROJECT_NAME}_s3" mc rb --force local/orders-bucket`.
 
-> **The image is the shared stack's concern**, and it pins a dated release
-> (`pgsty/silo:RELEASE.2026-09-16T00-00-00Z`) rather than `:latest`. Object-storage tags have
-> moved under us twice already - `minio/minio` and `minio/mc` were withdrawn from Docker Hub
-> entirely, and `localstack/localstack:latest` now refuses to start without a license token -
-> so it is nailed down over there. It also uses the plain tag, **not** `-distroless`: that
+> **The image is pinned** to a dated release (`pgsty/silo:RELEASE.2026-09-16T00-00-00Z`) rather
+> than `:latest`. Object-storage tags have moved under us twice already - `minio/minio` and
+> `minio/mc` were withdrawn from Docker Hub entirely, and `localstack/localstack:latest` now
+> refuses to start without a license token - so it is nailed down in
+> `docker-compose.devstack.yml`. It also uses the plain tag, **not** `-distroless`: that
 > variant drops the `mc` and `sh` that its healthcheck and `setup-devstack.sh` rely on.
 
 ### Durable workflow queue (DBOS)
@@ -617,10 +652,10 @@ Flip `DEV_MODE=false` on the `api` service in `docker-compose.yml` and provide
 
 ## Moving to Fargate / prod
 
-| Env var | Local (shared stack + `.env`) | Prod |
+| Env var | Local (the dev stack + `.env`) | Prod |
 |---|---|---|
 | `S3_ENDPOINT_URL` | `http://s3:9000` | unset (real AWS) |
-| `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | `minioadmin` / `minioadmin` (the shared stack's Silo root creds) | unset (use IAM role) |
+| `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | `minioadmin` / `minioadmin` (the dev stack's Silo root creds) | unset (use IAM role) |
 | `S3_FORCE_PATH_STYLE` | `true` | `false` |
 | `DBOS_DATABASE_URL` (worker + consumer + api) | `postgres:5432/orders_api_dbos` | your RDS/Aurora Postgres instance - the **same** database for all three |
 | `APP_DATABASE_URL` (consumer + api) | `postgres:5432/orders_api_main` | your RDS/Aurora Postgres instance |
