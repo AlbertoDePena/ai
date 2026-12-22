@@ -18,7 +18,7 @@ there rather than from memory, because each changes with its own release.
 
 | When the task involves | Read |
 |---|---|
-| Routes, dependencies, Pydantic models, responses | official **fastapi** skill. Bundled in the installed package: `python -c "import fastapi, pathlib; print(pathlib.Path(fastapi.__file__).parent / '.agents/skills/fastapi/SKILL.md')"`. If missing, the installed FastAPI predates it; say so and continue. |
+| Routes, dependencies, Pydantic models, responses | official **fastapi** skill. Fallback, if it isn't installed: the copy bundled in the installed package - `python -c "import fastapi, pathlib; print(pathlib.Path(fastapi.__file__).parent / '.agents/skills/fastapi/SKILL.md')"`. If that is missing too, the installed FastAPI predates it; say so and continue. |
 | Queue registration, enqueue, dequeue | **dbos-python** -> `references/queue-basics.md` |
 | What may go in a workflow vs a step | **dbos-python** -> `references/workflow-constraints.md`, `references/workflow-determinism.md` |
 | DBOS inside a FastAPI lifespan | **dbos-python** -> `references/lifecycle-fastapi.md` |
