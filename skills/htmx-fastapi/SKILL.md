@@ -13,11 +13,15 @@ This skill is deliberately thin. General FastAPI, htmx and design guidance lives
 
 | When the task involves | Read | Where to find it |
 |---|---|---|
-| Routes, dependencies, Pydantic models, FastAPI patterns | official **fastapi** skill | Bundled in the installed package. Locate it with `python -c "import fastapi, pathlib; print(pathlib.Path(fastapi.__file__).parent / '.agents/skills/fastapi/SKILL.md')"`. If the file is missing, the installed FastAPI predates it; say so and continue. |
-| `hx-*` attributes, swaps, events, headers, extensions | official **htmx-guidance** (htmx 4) | The skill of that name if installed; otherwise https://four.htmx.org/llms.txt and https://four.htmx.org/docs/whats-new-in-htmx-4 |
-| A request that misbehaves | **htmx-debugging** | same source as above |
-| Moving htmx 2 templates to 4 | **htmx-upgrade-from-htmx2**, then `npx htmx.org@4.0.0 upgrade-check -- ./app/templates` | same source as above |
+| Routes, dependencies, Pydantic models, FastAPI patterns | official **fastapi** skill | The `fastapi` skill. Fallback, if it isn't installed: the copy bundled in the installed package - `python -c "import fastapi, pathlib; print(pathlib.Path(fastapi.__file__).parent / '.agents/skills/fastapi/SKILL.md')"`. If that is missing too, the installed FastAPI predates it; say so and continue. |
+| `hx-*` attributes, swaps, events, headers, extensions | **htmx** skill -> `htmx-guidance.md` | Vendored verbatim from `bigskysoftware/htmx` `dist/skills` at a pinned release; `.version` in that skill says which. Fallback: https://four.htmx.org/llms.txt |
+| A request that misbehaves | **htmx** skill -> `htmx-debugging.md` | same source |
+| Moving htmx 2 templates to 4 | **htmx** skill -> `htmx-upgrade-from-htmx2.md`, then `npx htmx.org@4 upgrade-check -- ./app/templates` | same source |
 | New or restyled pages and components | **frontend-design** and **web-design-guidelines** | skills of those names, if installed |
+
+Those htmx files are htmx's own, so they track the library rather than this
+project: check `.version` before trusting a detail that changed between 4.0.x
+releases.
 
 Read the relevant ones before writing code. If one isn't available, say so in one line and continue with the project rules below.
 
@@ -94,8 +98,16 @@ def render(request: Request, page: str, partial: str, ctx: dict):
 
 ## 4. Known discrepancies (verify, don't guess)
 
-- **Selectors with spaces in `hx-trigger`:** the official What's New page says htmx 4 needs single quotes (`from:'closest form'`), while one copy of the htmx-guidance skill still shows htmx 2 parentheses. Trust https://four.htmx.org and test it.
-- **Inline handlers:** the official skill shows `hx-on:htmx:after:swap="..."`. Use that form, not the htmx 2 `hx-on::after-swap`.
+- ~~**Selectors with spaces in `hx-trigger`.**~~ **Resolved** against
+  `htmx-guidance.md` (htmx 4.0.2), which states it directly: a `from` or
+  `target` selector containing whitespace or commas needs single quotes, double
+  quotes, or the `<.../>` wrapper - `from:'form input'`, `from:"form input"`, or
+  `from:<form input/>`. The htmx 2 parentheses form was from a stale
+  third-party copy of the skill; the `htmx` skill is now vendored from
+  `bigskysoftware/htmx` itself, so prefer it over any other copy.
+- **Inline handlers:** `hx-on:htmx:after:swap="..."` - confirmed against
+  `htmx-guidance.md` (4.0.2), "Inline Event Handlers". Not the htmx 2
+  `hx-on::after-swap`.
 - The 204 + `HX-Redirect` session-expiry handling above is untested against htmx 4.
 
 ## Self-check

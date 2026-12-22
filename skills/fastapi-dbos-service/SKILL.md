@@ -1,6 +1,6 @@
 ---
 name: fastapi-dbos-service
-description: Scaffold a new Python service from an opinionated FastAPI + DBOS + Kafka + Postgres + S3 + OTel template. Produces three deployable services that share one shape (uvicorn + FastAPI + lifespan + /health) - an HTTP API, a DBOS durable-workflow queue worker, and a DBOS Kafka consumer (@DBOS.kafka_consumer) that runs one durable workflow per event to project it into Postgres and/or call an external REST API - plus two docker-compose projects in one repo - the three app services, and the project's OWN local dev stack (Postgres, Silo for S3, Redpanda, Mailpit, otel-lgtm/Grafana) with its own network, volumes and port lane - dbmate migrations, OpenTelemetry wiring, and SMTP email. Use whenever the user wants to start a new async Python microservice or event-driven service, a DBOS workflow worker, a Kafka consumer-to-Postgres projector, or an order/job-processing backend, parameterized around their own namespace and domain entity. Trigger on requests like "scaffold a new FastAPI service", "new DBOS worker service", "set up a Kafka consumer that writes to Postgres", "spin up an event-driven python service with workers", or "create a service like the orders demo for <X>". Pairs with the pg-role-provisioning skill for the database/role setup. Do NOT use for a plain single-file FastAPI app with no workers/queue/events.
+description: Scaffold a new Python service from an opinionated FastAPI + DBOS + Kafka + Postgres + S3 + OTel template. Produces three deployable services that share one shape (uvicorn + FastAPI + lifespan + /health) - an HTTP API, a DBOS durable-workflow queue worker, and a DBOS Kafka consumer (@DBOS.kafka_consumer) that runs one durable workflow per event to project it into Postgres and/or call an external REST API - plus two docker-compose projects in one repo - the three app services, and the project's OWN local dev stack (Postgres, Silo for S3, Redpanda, Mailpit, otel-lgtm/Grafana, generated from the local-dev-stack skill) with its own network, volumes and port lane - dbmate migrations, OpenTelemetry wiring, and SMTP email. Use whenever the user wants to start a new async Python microservice or event-driven service, a DBOS workflow worker, a Kafka consumer-to-Postgres projector, or an order/job-processing backend, parameterized around their own namespace and domain entity. Trigger on requests like "scaffold a new FastAPI service", "new DBOS worker service", "set up a Kafka consumer that writes to Postgres", "spin up an event-driven python service with workers", or "create a service like the orders demo for <X>". Pairs with the pg-role-provisioning skill for the database/role setup. Do NOT use for a plain single-file FastAPI app with no workers/queue/events.
 ---
 
 # FastAPI + DBOS service scaffold
@@ -10,7 +10,35 @@ turns it into a new service by substituting a **domain entity**, a **project
 name** and a **namespace**. The template is an order-processing demo; you
 re-theme it.
 
-## What the template contains
+## 1. Read these first
+
+This skill owns the **assembly**: the three-service topology, the parameters,
+and the rules that follow from them. Everything else has an owner - read it
+there rather than from memory, because each changes with its own release.
+
+| When the task involves | Read |
+|---|---|
+| Routes, dependencies, Pydantic models, responses | official **fastapi** skill. Bundled in the installed package: `python -c "import fastapi, pathlib; print(pathlib.Path(fastapi.__file__).parent / '.agents/skills/fastapi/SKILL.md')"`. If missing, the installed FastAPI predates it; say so and continue. |
+| Queue registration, enqueue, dequeue | **dbos-python** -> `references/queue-basics.md` |
+| What may go in a workflow vs a step | **dbos-python** -> `references/workflow-constraints.md`, `references/workflow-determinism.md` |
+| DBOS inside a FastAPI lifespan | **dbos-python** -> `references/lifecycle-fastapi.md` |
+| Recovery, `application_version`, shared system db | **dbos-python** -> `references/advanced-versioning.md`, `references/advanced-shared-database.md` |
+| Containers, ports, volumes, `PROJECT_NAME`, Silo/S3 | **local-dev-stack** (source of truth for the dev stack) |
+| Databases, roles, logins, schema, `<app>_main`/`_cache`/`_dbos` naming | **pg-role-provisioning** |
+
+## 2. Precedence when guidance conflicts
+
+1. The user's explicit request.
+2. **This skill's topology rules** (the Notes) - they are consequences of the
+   three-service shape and override generic advice about any one tool.
+3. The official **fastapi** and **dbos-python** skills, for how those tools work.
+4. **local-dev-stack** and **pg-role-provisioning**, for the infrastructure they own.
+
+The template targets **DBOS 3.x** (`dbos[otel]==3.4.0`). If generated code looks
+like DBOS 2.x, that is a bug - check `dbos-python` rather than copying patterns
+from older docs.
+
+## 3. What the template contains
 
 Three long-running services, each a uvicorn + FastAPI app with a `lifespan` and
 `/health`:
@@ -25,12 +53,6 @@ Three long-running services, each a uvicorn + FastAPI app with a `lifespan` and
 (sampled by a scheduled DBOS workflow) and a per-process liveness gauge. Keep
 both shapes - see the Notes.
 
-The template targets **DBOS 3.x** (`dbos[otel]==3.4.0`). Don't generate 2.x APIs
-into it: queues are `DBOS.register_queue*` **after** `DBOS.launch()` (not
-`Queue(name)` before it), Kafka ordering is `ordering="none"|"partition"|"topic"`
-(not `in_order=`), and there is no `@DBOS.scheduled`, `@DBOS.transaction` or
-`application_database_url`. See the `dbos-python` skill for the full 3.x rules.
-
 `worker` and `consumer` are two processes of **one** DBOS app; only the trigger
 differs. They share one system database (`<app>_dbos`), which is DBOS's normal
 horizontal-scaling shape - and that imposes one rule: **every process imports
@@ -41,13 +63,17 @@ process polls) can hand a process work it did not start. Only the Kafka poller
 and the queue registration stay per-process - see the Notes.
 
 Plus **two compose projects in one repo, reading one `.env`**:
-`docker-compose.yml` holds only those three app services, and
+`docker-compose.yml` (shipped here) holds only those three app services and
+joins the dev stack's network as `external: true`, while
 `docker-compose.devstack.yml` holds the project's **own** backing services
-(Postgres, Silo for S3, Redpanda + Console, Mailpit, otel-lgtm) with its own
-network, volumes and `PROJECT_NAME`-prefixed container names. The app file joins
-that network as `external: true`. The devstack file is a copy of the
-`local-dev-stack` skill's template - that skill is the source of truth for it,
-so keep the two in sync.
+(Postgres, Silo for S3, Redpanda + Console, Mailpit, otel-lgtm).
+
+**The devstack file is not vendored in this template - generate it from the
+`local-dev-stack` skill** (step 2 below). That skill owns the backing services;
+a forked copy here would have to be kept in sync, and wouldn't be. Everything
+this scaffold needs on top of it - the databases, schema, bucket and topic - is
+in `setup-devstack.sh` and `backing/init-db.sql`, which *are* shipped here
+because they are this application's, not the stack's.
 
 Then `setup-devstack.sh` (creates this project's databases, schema, bucket and
 topic inside its stack - all idempotent), `backing/init-db.sql` (the SQL that
@@ -61,7 +87,7 @@ async-pool rule, two separate databases, dbmate-owned schema, fail-fast,
 host-vs-in-network addressing, delivery semantics). Carry those conventions into
 whatever you add; don't reinvent them.
 
-## Parameters
+## 4. Parameters
 
 Ask the user for these (offer the demo defaults):
 
@@ -73,18 +99,30 @@ Ask the user for these (offer the demo defaults):
 | **app DB name** | `orders_api_main` | `APP_DATABASE_URL` database |
 | **DBOS DB name** | `orders_api_dbos` | `DBOS_DATABASE_URL` database, shared by worker + consumer + api |
 
-Database names follow the `pg-role-provisioning` convention - `<app>_main`,
-`<app>_cache`, `<app>_dbos` - all three derived from the `<app>` base, so every
-db name carries a suffix and nothing sits on the bare `<app>`. This stack has
-no cache, so it uses two of the three. `<app>_dbos` is shorter than the name
-DBOS derives from `<app>_main` on its own, which is why `DBOS_DATABASE_URL` is
-always set explicitly rather than left to a default.
+Database names follow the **pg-role-provisioning** convention -
+`<app>_main`, `<app>_cache`, `<app>_dbos`. That skill owns the convention and
+the reason `DBOS_DATABASE_URL` must always be set explicitly rather than left
+to a default; don't restate it here. This stack has no cache, so it uses two of
+the three (`-k` skips the third).
 
-## Steps
+## 5. Steps
 
 1. **Copy** `template/` into the user's chosen project directory.
 
-2. **Re-theme the entity.** Replace the order/orders/Order nouns with the
+2. **Generate the dev stack.** Use the **local-dev-stack** skill to produce
+   `docker-compose.devstack.yml` in the new project, with the same
+   `PROJECT_NAME` and port lane chosen in step 4. Then apply this scaffold's two
+   deltas, which are the only intended differences from that skill's template:
+   - the header comment points at `./run-local.sh infra` as the way to start it;
+   - `backing/init-db.sql` is **not** mounted into
+     `/docker-entrypoint-initdb.d`. That mount fires on a fresh volume only;
+     `./setup-devstack.sh` applies the same file with `psql`, so it stays
+     re-runnable after a `down -v` or a hand-dropped database.
+
+   If the project already has a devstack file, update it in place - one project,
+   one stack.
+
+3. **Re-theme the entity.** Replace the order/orders/Order nouns with the
    user's entity across identifiers and strings. Touch points:
    - `constants.py` - `QUEUE_NAME`, `PROCESS_ORDER_WORKFLOW`, `KAFKA_TOPIC`
      (`<entity>-events`), `KAFKA_CONSUMER_GROUP`, `BUCKET_NAME`, `APP_NAME`.
@@ -108,7 +146,7 @@ always set explicitly rather than left to a default.
    A careful global rename (`order`->`<entity>`, `Order`->`<Entity>`) is usually
    the fastest path; review the diff.
 
-3. **Set project name, namespace + DB names.** Update `.env.example`:
+4. **Set project name, namespace + DB names.** Update `.env.example`:
    `PROJECT_NAME` (the repo slug, lowercased, `-` → `_`), the DB URLs (both) and
    the OTel names; and `backing/init-db.sql` (schema name + `search_path` + both
    DB names) to the chosen namespace and DB names. Keep table references
@@ -119,18 +157,18 @@ always set explicitly rather than left to a default.
    apart from every other project's, and the `<app>_main`/`<app>_dbos`
    convention keeps the database names consistent inside it.
 
-   **Pick a port lane.** Run `docker ps --format '{{.Names}}\t{{.Ports}}'`. If
-   another project's dev stack already holds the defaults (5432, 9000/9001,
-   8025/1025, 19092/8080, 3000/4317/4318, 8000-8002), shift this project's whole
-   set by +100 in `.env.example` and say which lane you chose. The host-side URLs
-   are built from those variables, so nothing else needs editing.
+   **Pick a port lane.** The **local-dev-stack** skill owns that procedure
+   (check what is already published, shift the whole set by +100, record the
+   lane in `.env`). This scaffold only adds the three app ports 8000-8002 to
+   whatever lane you choose. The host-side URLs are built from those variables,
+   so nothing else needs editing.
 
    `.env.example` carries the password twice on purpose: `POSTGRES_PASSWORD`
    (raw, for the Postgres container) and `POSTGRES_PASSWORD_URLENC`
    (percent-encoded, for the `postgresql://` URLs). If the user's password has
    `@ : / ? #` in it, encode it - a bare `@` silently breaks URL parsing.
 
-4. **Provision the databases.** Use the **pg-role-provisioning** skill with the
+5. **Provision the databases.** Use the **pg-role-provisioning** skill with the
    same namespace to create the roles, the databases, the schema, and the
    `search_path`. That skill provisions `<app>_main`, `<app>_cache` and
    `<app>_dbos`; this stack uses `<app>_main` and `<app>_dbos` and leaves the
@@ -140,7 +178,7 @@ always set explicitly rather than left to a default.
    its own. (`backing/init-db.sql`, applied by `./setup-devstack.sh`, is only a
    minimal local stand-in for it.)
 
-5. **Bring it up** (also in `README.md`):
+6. **Bring it up** (also in `README.md`):
    ```bash
    cp .env.example .env            # PROJECT_NAME + the port lane
    ./run-local.sh infra            # start this project's dev stack (no-op if up)
@@ -154,7 +192,7 @@ always set explicitly rather than left to a default.
    PATH (standalone binary). On a machine where Compose is only the standalone
    binary, it's `docker-compose` instead of `docker compose`.
 
-## Notes
+## 6. Notes
 
 - Keep the DBOS system DB and the application DB separate, but keep it to **one
   system DB for the whole app**: every DBOS service shares `<app>_dbos`. DBOS
@@ -218,46 +256,20 @@ always set explicitly rather than left to a default.
   compose file.** Two projects, one repo: the app file is the part that maps onto
   what deploys (in prod the backing services become RDS/Aurora, S3,
   MSK/Redpanda Cloud, SES and a collector), and the devstack file has no
-  counterpart there. The app file declares the stack's network as
-  `external: true` and addresses `postgres`, `s3`, `redpanda`, `mailpit` and
-  `grafana` by service name. App services take no restart policy (fail-fast must
-  be visible) and no `container_name` (it breaks `--scale` and collides across
-  projects); the backing ones take both, prefixed with `PROJECT_NAME`.
-- **No `depends_on` on the backing services** - compose can only express that
-  within one project, and the dev stack is its own. Start it first
-  (`./run-local.sh infra`); `external: true` makes compose refuse to start if it
-  isn't up, which is the right failure.
-- **Every published port is a `.env` variable, and a project takes one lane.**
-  Containers, networks and volumes are `PROJECT_NAME`-prefixed and never collide;
-  host ports are the exception, so a second project scaffolded from this template
-  shifts its whole set by +100 (backing ports and 8000-8002 together). A
-  `docker-compose.override.yml` with `ports: !override [...]` is still the escape
-  hatch for a personal one-off remapping - a plain list is appended, not
-  replaced - but the lane in `.env` is the normal answer.
-- **Object storage is Silo** (`pgsty/silo`), a maintained community fork of the
-  open-source MinIO server, running in the dev stack as the service `s3` (the
-  container `<PROJECT_NAME>_s3`). It keeps MinIO's S3 API, `MINIO_*` env vars and
-  on-disk format, so it's a drop-in: blobs persist on that stack's volume, the
-  web console is on `S3_CONSOLE_PORT`, and `mc` ships inside the image (which is
-  how `setup-devstack.sh` creates the bucket).
-  - Don't reach for MinIO or LocalStack instead: `minio/minio` and `minio/mc`
-    were withdrawn from Docker Hub (404), and `localstack/localstack:latest`
-    exits with `License activation failed!` without a `LOCALSTACK_AUTH_TOKEN`
-    (its last free line is 4.9, and its community S3 is in-memory only).
-  - `.env`'s AWS keys default to `MINIO_ROOT_USER`/`MINIO_ROOT_PASSWORD`, which
-    start that container. Silo enforces key >= 3 and secret >= 8 characters and
-    refuses to start otherwise, so `test`/`test` is not a usable default.
+  counterpart there. App services take no restart policy (fail-fast must be
+  visible) and no `container_name` (it breaks `--scale` and collides across
+  projects). How the stack itself is named, scoped, ported and torn down -
+  `PROJECT_NAME` prefixes, port lanes, `external: true`, `down -v`, Silo as the
+  S3 service - belongs to **local-dev-stack**; read it there.
 - **Provisioning is a script, not a compose side effect.** `setup-devstack.sh`
   creates the databases, schema, bucket and topic. The
   `/docker-entrypoint-initdb.d` mount would work now that the Postgres volume
   belongs to this project alone, but it fires on a fresh volume only; the script
   is re-runnable, which is what you want after a `down -v` or a hand-dropped
   database. Keep every step idempotent.
-- **`down -v` is this project's own now.** `docker compose -f
-  docker-compose.devstack.yml down -v` deletes this project's data and nothing
-  else on the machine, so a full reset is a legitimate fix (followed by
-  `setup-devstack.sh` + `migrate.sh`). Dropping just the databases and bucket is
-  the lighter option - README "Resetting" has both. Still confirm before
+- **After a `down -v`, re-run `./setup-devstack.sh` then `./migrate.sh`** - the
+  stack comes back empty, and those two are what put this application's
+  databases, schema, bucket, topic and read-model table back. Confirm before
   destroying data the user may want.
 - Drop any service the user doesn't need (e.g. no Kafka consumer, or no email),
   but preserve the lifespan + `/health` shape for the ones that remain. Dropping

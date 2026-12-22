@@ -158,13 +158,13 @@ stack's `docker-compose down -v` safe - it holds every repo's data.
 - **Adding the app to this compose file is fine** (one project, one network) -
   give it `depends_on` with `service_healthy` and point it at the service names.
   Keeping the app in its own `docker-compose.yml` that joins
-  `<PROJECT_NAME>_devstack` as `external: true` is the other shape, and the one
-  the `fastapi-dbos-service` skill uses: it leaves the app's compose file as the
-  part that maps onto what deploys, at the cost of `depends_on` not reaching
-  across projects (`external: true` makes compose refuse to start without the
-  stack, which is the right failure).
-- The `fastapi-dbos-service` skill ships a copy of this stack
-  (`docker-compose.devstack.yml`) alongside its three app services. If the user
-  is scaffolding that service, use that skill - don't add a second stack. This
-  skill stays the source of truth for the backing services; keep the two copies
-  in sync.
+  `<PROJECT_NAME>_devstack` as `external: true` is the other shape: it leaves
+  the app's compose file as the part that maps onto what deploys, at the cost of
+  `depends_on` not reaching across projects (`external: true` makes compose
+  refuse to start without the stack, which is the right failure).
+- **This skill is the source of truth for the backing services.** A scaffold
+  that also produces app services should *generate* its
+  `docker-compose.devstack.yml` from this template and record its deltas, rather
+  than carrying a forked copy that has to be kept in sync. One project gets one
+  stack: if a repo already has a devstack file, update it in place - never add a
+  second.

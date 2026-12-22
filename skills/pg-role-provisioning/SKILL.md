@@ -16,19 +16,19 @@ Each application gets **three databases** — `<app>_main`,
 `<app>_cache` and `<app>_dbos` — all sharing the same namespace roles
 and schema name. All three names derive from the `-a <app>` base, and
 every one carries a suffix: the application database is `<app>_main`,
-**not** the bare `<app>`. The cache database holds an `UNLOGGED`
-`cache(key, value, expires_at)` table and runs with
-`synchronous_commit = off`; it is a separate database because that
-setting is per-database and must not apply to `<app>_main`.
+**not** the bare `<app>`. **This skill owns that naming convention**;
+other skills scaffolding against these databases should point here
+rather than restating it.
 
 `<app>_dbos` is deliberately **shorter** than the name DBOS derives from
 the application database on its own, so an application must be pointed
 at it explicitly — `DBOS_SYSTEM_DATABASE_URL`, or the equivalent field
-in its DBOS config. Mention this when scaffolding a DBOS app against
-these databases; leaving it to the default lands the app on a database
-that was never provisioned. Nothing in the toolkit derives the name:
-`migrate-dbos-system.sh` and `dbosctl sysdb migrate` both take the
-system database URL as an argument.
+in its DBOS config. Leaving it to the default lands the app on a
+database that was never provisioned. Nothing in the toolkit derives the
+name: `migrate-dbos-system.sh` and `dbosctl sysdb migrate` both take the
+system database URL as an argument. For how DBOS itself uses that
+database, read the **dbos-python** skill —
+`references/advanced-shared-database.md` and `references/lifecycle-config.md`.
 
 The namespace is a **required parameter** everywhere — pass
 `-n <namespace>` (and optionally `-s <schema>` if the schema should be
@@ -60,8 +60,9 @@ scripts/
   create-login.pgsql.sql            # SQL behind create-login.sh
   migrate-dbos-system.sh            # run `dbosctl sysdb migrate`, grant the app role access to DBOS tables
 references/
-  README.md                         # full documentation: role model, all options, workflow, gotchas
+  README.md                         # full documentation: role model, all options, gotchas
   cache.md                          # the <app>_cache database: table, query patterns, trade-offs
+  sql-internals.md                  # why setup-database-roles.pgsql.sql is written the way it is
 ```
 
 Copy the whole `scripts/` directory into the user's project (all five
@@ -159,132 +160,76 @@ rather than assuming a single script run handles a rename.
 ## The app schema is skipped on the DBOS system db
 
 `setup-database-roles.pgsql.sql` takes an optional `create_app_schema`
-psql variable (`true`/`false`, default `true`). `create-application-databases.sh`
-sets it to `true` for `<app>_main` and `false` for the `<app>_dbos`
-db, via `\set create_app_schema ...` before each `\i` call — the same
-`schema_name` value is passed once, up front, for both databases; the
-flag just controls whether that run actually creates the schema.
+psql variable (`true`/`false`, default `true`).
+`create-application-databases.sh` sets it to `true` for `<app>_main` and
+`<app>_cache` and `false` for `<app>_dbos`. When `false`, role creation
+and the `public`/`PUBLIC` lockdown still happen - that hardening is the
+reason to run this script against the system db at all, since
+`dbosctl sysdb migrate` never does it - while the application schema and
+its grants are skipped, and only `<namespace>_application` keeps
+`CONNECT` (the other three tiers are explicitly revoked).
 
-When `false`, role creation and the `public`/`PUBLIC` lockdown still
-happen (that's the actual reason to run this script against the DBOS
-system db at all — `dbosctl sysdb migrate` never does that hardening);
-the application-schema creation and its schema-level grants are skipped.
-This avoids leaving a pointless, empty app schema sitting in the DBOS
-system database, since DBOS puts its real tables in its own `dbos`
-schema instead.
-
-The flag also decides **which roles get `CONNECT`**:
-
-- `true` (`<app>_main`, `<app>_cache`) — all four tiers.
-- `false` (DBOS system db) — only `<namespace>_application`, and the
-  other three are explicitly *revoked* so re-running tightens a system
-  db provisioned by an earlier version. `dbosctl sysdb migrate
-  --app-role` grants the `dbos` schema to exactly one role, so `CONNECT`
-  for the other three only bought a session in which every query failed.
-
-Two related traps when working on the DBOS system db:
-
-- `--app-role` must be the **application** role. `dbosctl` emits
-  `GRANT ALL PRIVILEGES` (verify with `--print-user-role`); it has no
-  read-only mode, so pointing it at a `_readonly` tier silently makes
-  that tier read/write.
-- `dbos.workflow_status` stores serialized workflow `inputs`, `output`
-  and `request` plus the authenticated user and roles. Read access there
-  exposes application payloads and caller identity, so widen it via a
-  column-projecting **view**, never by granting `SELECT` on the table.
-
-If asked to change this default, or to run the roles script standalone,
-remember: omitting `-v create_app_schema=...` behaves as `true` (full
-backward-compatible behavior).
+Omitting `-v create_app_schema=...` behaves as `true`. The full
+rationale - why the other three tiers' `CONNECT` was useless, and why
+re-running tightens an older system db - is in `references/README.md`
+-> "Why still run `setup-database-roles.pgsql.sql` on the system db?".
 
 ## The cache database
 
 `create-application-databases.sh` provisions `<app>_cache` alongside the
 other two and applies `setup-database-roles.pgsql.sql` with
-`create_app_schema=true` **and** `create_cache_table=true` — the only
-database that gets the second flag. That adds, in the application
-schema:
+`create_app_schema=true` **and** `create_cache_table=true` - the only
+database that gets the second flag. That adds an `UNLOGGED`
+`cache(key, value, expires_at)` table in the application schema, tightened
+autovacuum storage parameters, and `synchronous_commit = off` on the
+database. `-k` skips the whole database.
 
-```sql
-CREATE UNLOGGED TABLE cache (
-    key        text        PRIMARY KEY,
-    value      jsonb       NOT NULL,
-    expires_at timestamptz NOT NULL
-) WITH (fillfactor = 70, autovacuum_vacuum_scale_factor = 0.02,
-        autovacuum_vacuum_cost_delay = 0);
-CREATE INDEX cache_expires_at_idx ON cache (expires_at);
-ALTER DATABASE <app>_cache SET synchronous_commit = off;
-```
+It is a **separate database** because `UNLOGGED` is per-table but
+`synchronous_commit` is per-database: a cache table in `<app>_main` would
+relax durability for every row in `<app>_main`. Don't "simplify" it back
+into the application database.
 
-`-k` skips the whole database. `references/cache.md` has the table, the
-set/get/sweep/flush queries, and the trade-offs — **read it before
-advising anyone to rely on this cache**, and before changing the DDL.
-The points most likely to come up:
-
-- **Why its own database.** `UNLOGGED` is per-table but
-  `synchronous_commit` is per-**database**; there is no table-level
-  setting. A cache table in `<app>_main` would mean relaxing durability
-  for every row in `<app>_main`. Don't "simplify" the cache back into the
-  application database, and don't set `create_cache_table=true` against
-  any database holding data you'd mind losing.
-- **The two settings aren't redundant.** An unlogged table writes no WAL
-  for its data, but a write transaction still assigns an XID and writes
-  a commit record, which is fsynced unless `synchronous_commit` is off.
-- **`UNLOGGED` means crash → empty.** PostgreSQL truncates the table
-  during crash recovery (a clean restart keeps the rows) and its
-  contents never reach a physical standby. Code must treat a miss on a
-  just-written key as normal.
-- **Reads must filter `expires_at > now()`.** The sweep is lazy, so
-  expired rows stay readable until it runs. Dropping that predicate is
-  a correctness bug, not a missed optimisation.
-- **Every refresh is a non-HOT update.** `expires_at` is indexed and
-  rewritten on each upsert, so a HOT update is impossible — hence the
-  tightened autovacuum storage parameters. `cache.md` covers the
-  index-free variant that trades sweep cost for HOT updates.
-- **`CREATE TABLE IF NOT EXISTS` won't migrate an existing table.** If
-  the cache DDL changes, an already-provisioned cache table is left
-  exactly as it was. Drop it — the data is disposable — and re-run.
+**Read `references/cache.md` before advising anyone to rely on this cache
+or changing the DDL** - it owns the table definition, the
+set/get/sweep/flush queries, the `UNLOGGED` crash semantics, the
+`expires_at > now()` read predicate, the non-HOT-update cost, and the
+re-provisioning behaviour when the DDL changes.
 
 The table is created by the provisioning script rather than by
 application migrations for the same reason everything else here is: none
 of the four permission roles has `CREATE` on the schema. Grants come
-from the normal role blocks (so all four tiers get their usual DML),
-plus an explicit `TRUNCATE` on `cache` for the two read/write tiers,
-since `TRUNCATE` isn't part of the DML the model otherwise hands out.
+from the normal role blocks, plus an explicit `TRUNCATE` on `cache` for
+the two read/write tiers, since `TRUNCATE` isn't part of the DML the
+model otherwise hands out.
 
 ## Editing the SQL
 
-If you need to change what the permission roles get access to (new
-default privileges, a new role tier, etc.), edit
-`scripts/setup-database-roles.pgsql.sql`. It reads `role_prefix` and
-`schema_name` from a temp table populated from psql `-v` variables (psql
-does **not** substitute `:'variables'` inside `$$ ... $$` dollar-quoted
-blocks, which is why the temp-table indirection exists — don't
-"simplify" it back to direct `:'role_prefix'` references inside a `DO $$`
-block, it will silently fail to substitute). Every dynamic identifier
-(role name, schema name) must go through `EXECUTE format('...', %I, ...)`
-rather than being spliced into a plain SQL string.
+`scripts/setup-database-roles.pgsql.sql` is where the permission model
+lives - new default privileges, a new role tier, changed grants.
+**Read `references/sql-internals.md` before editing it.** Three of its
+constructs look like accidental complexity and are not: the temp-table
+indirection for `role_prefix`/`schema_name` (psql does not substitute
+`:'vars'` inside `$$ ... $$`), the deliberately **global**
+`ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ... FROM PUBLIC`, and the
+placement of the `create_cache_table` guard near the top of the file.
+Each has a failure mode that reports success and silently does nothing.
 
-One more trap in that file: the revoke that strips PUBLIC's implicit
-`EXECUTE` on application-schema functions is deliberately **global**
-(`ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC`, no
-`IN SCHEMA`). The schema-scoped spelling reports success and does
-nothing — a schema-scoped default is merged with the built-in default
-rather than replacing it, and an ACL cannot record a negative, so PUBLIC
-keeps `EXECUTE` and every new function still comes out with `=X`. Don't
-"scope it properly" to the app schema; that silently reopens a
-`SECURITY DEFINER` escalation path past the read-only tiers.
+## Traps
 
-`create_app_schema` and `create_cache_table`, by contrast, are plain
-psql variables gated with `\if :create_app_schema ... \endif` (a psql meta-command, evaluated by
-psql itself before anything is sent to the server) — it doesn't need the
-temp-table treatment since nothing inside the gated `DO $$` blocks needs
-to know the flag's value at runtime; psql just skips sending those
-statements at all when it's false.
+These three cause **silent** failures on the normal path, so they are
+repeated here rather than left to the references:
 
-That gating has one consequence worth remembering if you touch the cache
-block: it lives *inside* the `create_app_schema` region, so psql skips
-it entirely when that flag is false. The check that rejects
-`create_cache_table=true` + `create_app_schema=false` therefore sits near
-the top of the file, where both branches are live — a guard written
-inside the cache block itself could never fire.
+- **`--app-role` must be the application role.** `dbosctl` emits
+  `GRANT ALL PRIVILEGES` (verify with `--print-user-role`) and has no
+  read-only mode, so pointing it at a `_readonly` tier quietly makes
+  that tier read/write.
+- **Never `GRANT SELECT` on `dbos.workflow_status`.** It stores
+  serialized workflow `inputs`, `output` and `request` plus the
+  authenticated user and roles; widen access with a column-projecting
+  **view** instead.
+- **The `REVOKE EXECUTE ... FROM PUBLIC` must stay global**, not scoped
+  `IN SCHEMA`. The scoped spelling reports success and does nothing (a
+  schema-scoped default is merged with the built-in default rather than
+  replacing it, and an ACL cannot record a negative), leaving PUBLIC
+  with `EXECUTE` on every new function and reopening a
+  `SECURITY DEFINER` escalation path past the read-only tiers.

@@ -481,26 +481,10 @@ itself intact.
 
 ## Typical workflow
 
-```bash
-export PATH="/opt/homebrew/opt/libpq/bin:$PATH"   # macOS/Homebrew psql
-CONN='postgresql://admin@localhost:5432/postgres'
-NS='acme'   # pick your namespace once, reuse it everywhere below
-
-# 1. Provision orders_api_main + orders_api_cache + orders_api_dbos
-#    (add -k to skip the cache db)
-./create-application-databases.sh -c "$CONN" -a orders_api -n "$NS"
-
-# 2. Migrate the DBOS system database (creates the dbos schema/tables)
-./migrate-dbos-system.sh \
-  -c 'postgresql://admin@localhost:5432/orders_api_dbos' \
-  -r "${NS}_application" -n "$NS" -i
-
-# 3. Attach a read/write service account for the app
-./create-login.sh -c "$CONN" -u "${NS}_app_orders" -r "${NS}_application" -n "$NS"
-
-# 4. Attach a read-only login for a developer
-./create-login.sh -c "$CONN" -u "${NS}_jdoe" -r "${NS}_developer_readonly" -n "$NS"
-```
+The four-step sequence - provision the databases, migrate the DBOS system
+database, attach a read/write service account, attach a read-only
+developer login - is in `SKILL.md` under "Core workflow", which is the
+single copy. `psql` must be on PATH first (see Prerequisites above).
 
 Because the DBOS system database also uses the namespace's permission
 roles, grant the application's DBOS login the `<namespace>_application`
