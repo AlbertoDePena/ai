@@ -47,7 +47,9 @@ Two compose projects live in this repo, reading one shared `.env`:
 - **`docker-compose.devstack.yml`** - this project's **own** local dev stack: Postgres, Silo
   for S3, Redpanda + Console, Mailpit, otel-lgtm. Its own network, its own volumes, its own
   container names (all prefixed with `PROJECT_NAME`), so its data belongs to this repo and
-  nothing else on the machine can delete it.
+  nothing else on the machine can delete it. It is generated from the `local-dev-stack`
+  skill, which stays the source of truth for the backing services; if it is missing,
+  generate it there rather than writing one by hand.
 - **`docker-compose.yml`** - the three app processes (`api`, `worker`, `consumer`). They
   attach to the dev stack's network and address it by service name (`postgres`, `s3:9000`,
   `redpanda:9092`, `mailpit`, `grafana:4317`).
